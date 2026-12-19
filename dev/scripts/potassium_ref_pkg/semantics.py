@@ -219,7 +219,7 @@ def script_context(node) -> str:
 
 
 def extract_script_semantics(node) -> dict:
-    """Fast per-script semantic extraction (cached by sha256 by caller)."""
+    """Fast per-script semantic extraction (cached by source hash and availability)."""
     text = node.text or ""
     lines = text.splitlines()
     line_count = len(lines)
@@ -381,9 +381,11 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
     per_script_health = {}
 
     for node in export.scripts:
-        if node.sha not in sem_cache:
-            sem_cache[node.sha] = extract_script_semantics(node)
-        sem = sem_cache[node.sha]
+        # Failed exports may contain the same bytes as a valid script.
+        cache_key = (node.sha, node.missing)
+        if cache_key not in sem_cache:
+            sem_cache[cache_key] = extract_script_semantics(node)
+        sem = sem_cache[cache_key]
         h = sem["health"]
         ctx = script_context(node)
         is_lib = is_library_fn(node)
@@ -582,6 +584,7 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         "totalAnonLocals": total_anon,
         "missingOrFallbackCount": len(missing_or_fallback),
         "missingOrFallback": missing_or_fallback[:60],
+        "lowReadabilityCriticalCount": len(low_readability),
         "lowReadabilityCritical": low_readability[:40],
         "perScript": per_script_health,
     }
