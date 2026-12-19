@@ -328,6 +328,54 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertEqual(len(self.run_for(rx, 5)), 0)
         self.assertEqual(len(self.builds), 1)
 
+    def check_restart_during_command(self, command):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        diff = self.out / "live-diff.md"
+        diff.write_bytes(b"previous diff")
+        published = [diff, self.out / "live-status.json", self.out / "live-evidence-carry.json"]
+        before = [path.read_bytes() for path in published]
+        original = live.run_exe
+
+        def racing(exe, args, log, capture=None):
+            result = original(exe, args, log, capture)
+            if args[0] == command:
+                live.run_exe = original
+                agent.start("eeeeeeee-5555")
+                agent.stream(5)  # larger journal, only the session reveals the reset
+                agent.status("initial")
+            return result
+
+        live.run_exe = racing
+        agent.stream(1)
+        self.assertEqual(self.run_for(rx, 3), [])
+        self.assertEqual([path.read_bytes() for path in published], before)
+        self.assertFalse((self.out / "gen-000002").exists())
+        agent.status("steady")
+        built = self.tick(rx)
+        self.assertEqual((built["generation"], built["scripts"], built["reason"]), (2, 5, "reset"))
+
+    def test_restart_during_conversion(self):
+        self.check_restart_during_command("--convert-native")
+
+    def test_restart_during_diff(self):
+        self.check_restart_during_command("--diff")
+
+    def test_append_during_conversion_is_published_next(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        original = live.run_exe
+
+        def racing(exe, args, log, capture=None):
+            live.run_exe = original
+            agent.stream(1)
+            return original(exe, args, log, capture)
+
+        live.run_exe = racing
+        self.assertEqual(self.first_build(agent, rx)["scripts"], 3)
+        self.assertEqual([r["scripts"] for r in self.run_for(rx, 5)], [4])
+
     def test_follow_switch_and_rejections(self):
         agent = FakeAgent(self.base, place=1)
         agent.stream(2)

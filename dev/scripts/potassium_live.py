@@ -425,12 +425,20 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     shape_per, merged, time_per, merged_time, folded = carry_totals(out, place_id, session, stream)
     merged_listeners = compact_listeners(listener_base(out, place_id) + stream)
     write_atomic(stage / "live-evidence.json", dumps(evidence_doc(merged, merged_listeners, merged_time)) + "\n")
-    # The agent may have restarted between the caller's identity read and staging: never publish such a mixed generation.
-    meta = read_json(live / "manifest.json")
-    now_session = meta.get("session") if isinstance(meta.get("session"), str) else read_json(live / "live-status.json").get("session")
-    manifest = live / "manifest.partial.jsonl"
-    now_size = manifest.stat().st_size if manifest.is_file() else -1
-    if (expected_session is not None and now_session != expected_session) or (expected_size is not None and 0 <= now_size < expected_size):
+
+    def restarted():
+        meta = read_json(live / "manifest.json")
+        now_session = meta.get("session") if isinstance(meta.get("session"), str) else read_json(live / "live-status.json").get("session")
+        if expected_session is not None and now_session != expected_session:
+            return True
+        if expected_size is None or expected_size < 0:
+            return False
+        try:
+            return (live / "manifest.partial.jsonl").stat().st_size < expected_size
+        except OSError:
+            return True
+
+    if restarted():
         log("agent restarted while staging; generation discarded")
         return ABORTED
     if not scripts and not remotes:
@@ -451,6 +459,10 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     name = f"gen-{number:06d}"
     target = out / name
     ok = run_exe(exe, ["--convert-native", "--no-tovek-update", stage, target], log)
+    if ok and restarted():
+        log("agent restarted during conversion; generation discarded")
+        shutil.rmtree(target, ignore_errors=True)
+        return ABORTED
     if not ok:
         shutil.rmtree(target, ignore_errors=True)
         return None
@@ -461,13 +473,11 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
         except OSError:
             pass
     previous = out / f"gen-{number - 1:06d}"
-    if suppress_diff:
-        where = place_id if place_id is not None else "unknown"
-        write_atomic(out / "live-diff.md", f"New server session (reset); diff against the previous session suppressed. placeId: {where}.\n")
-    elif previous.is_dir():
-        # convert-native already analysed this generation; a second full analysis (--reindex --previous)
-        # roughly doubled build time, so only the cheap graph diff is computed here.
-        run_exe(exe, ["--diff", previous, target, "--md"], log, capture=out / "live-diff.md")
+    pending_diff = target / ".live-diff.pending"
+    has_diff = False
+    if not suppress_diff and previous.is_dir():
+        # Keep the published diff intact until the slow subprocess has finished.
+        has_diff = run_exe(exe, ["--diff", previous, target, "--md"], log, capture=pending_diff)
     # agentRoot lets the MCP server find the agent's probe/ mailbox (see dev/LIVE-MODE.md "Live probes").
     status = {"generation": number, "workspace": name, "scripts": len(scripts), "remotes": len(remotes), "agentRoot": str(Path(live).resolve())}
     # Deterministic session facts for the MCP / TUI (no timestamps): short session id, place, reset count, why this generation exists.
@@ -489,6 +499,15 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     rev = read_json(out / "live-status.json").get("evidenceRev")
     rev = rev if isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0 else 0
     status["evidenceRev"] = status["evidenceFolded"] = rev
+    if restarted():
+        log("agent restarted before publication; generation discarded")
+        shutil.rmtree(target, ignore_errors=True)
+        return ABORTED
+    if suppress_diff:
+        where = place_id if place_id is not None else "unknown"
+        write_atomic(out / "live-diff.md", f"New server session (reset); diff against the previous session suppressed. placeId: {where}.\n")
+    elif has_diff:
+        pending_diff.replace(out / "live-diff.md")
     write_atomic(out / "live-status.json", dumps(status) + "\n")
     if place_id is not None and isinstance(staged, list):
         # Evidence survives agent resets for the same place; analyzer matches it by path.
