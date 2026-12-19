@@ -1031,6 +1031,8 @@ def build_graph(export, watch, previous, spy_events=None):
             nrec["inferred"] = True
         if node.id in clone_to_canonical:
             nrec["runtimeCloneOf"] = clone_to_canonical[node.id]
+        elif node.id in clone_counts:
+            nrec["runtimeClones"] = clone_counts[node.id]
         nodes.append(nrec)
     hubs = compute_pagerank(export, scripts, clone_to_canonical)
     # Forward exports across single-hop barrel re-exports (`return require(target)`).
@@ -1052,6 +1054,8 @@ def build_graph(export, watch, previous, spy_events=None):
     ui_map = build_ui_map(export, scripts, flows, sem_bundle["stateBus"], clone_to_canonical)
     action_map = build_actions(export, scripts, protocol, all_module_calls, clone_set, _is_library_node)
     mech_loops.sort(key=lambda x: (x["api"], export.nodes[x["script"]].logical, x["line"]))
+    # Filter before ranking so copies cannot crowd distinct schemas out of the 24-table budget.
+    mech_tables = [table for table in mech_tables if table["id"] not in clone_set]
     mech_tables.sort(key=lambda x: (x["isLibrary"], -x["entries"], x["logicalPath"], x["id"]))
     data_schemas = build_data_schemas(export, mech_tables)
     pitfalls_list = []

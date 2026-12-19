@@ -1770,7 +1770,9 @@ class GameRefIndex:
                     if len(entries) >= lim:
                         break
             i += 1
-        schema_rec = next((s for s in (self._meta("dataSchemas", []) or []) if s.get("id") == node["id"]), None)
+        # Older capped indexes may contain only the copy, without its template.
+        schemas = {s["id"]: s for s in self._meta("dataSchemas", []) or []}
+        schema_rec = schemas.get(node["id"]) or schemas.get(node.get("runtimeCloneOf"))
         return {
             "found": True,
             "logicalPath": node["logicalPath"],
@@ -1936,6 +1938,7 @@ class GameRefIndex:
             "logicalPath": node["logicalPath"],
             "className": node.get("className"),
             "readableFile": node.get("readableFile"),
+            **{key: node[key] for key in ("runtimeClones", "runtimeCloneOf") if key in node},
             "context": hinfo.get("context"),
             "executionContext": an.get("executionContext"),
             "isLibrary": hinfo.get("isLibrary"),

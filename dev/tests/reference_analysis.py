@@ -915,6 +915,31 @@ return {}
         self.assertEqual(graph["stats"]["remoteBreakdown"]["exact"], 1)
         self.assertEqual(graph["stats"]["remoteBreakdown"]["inferred"], 2)
 
+    def test_clone_schema_preserves_query_by_copy(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        src = "return {\n" + "".join(
+            f"    {key} = {{\n        Damage = 10,\n    }},\n" for key in ("Sword", "Shield", "Bow")
+        ) + "}\n"
+        self.fixture.add("template", "ItemData", "specials", src)
+        self.fixture.add("copy1", "ItemData", "world", src)
+        self.fixture.add("copy2", "ItemData", "world", src)
+        self.fixture.add("variant", "ItemData", "world", src.replace("10", "11"))
+        graph = self.fixture.write().graph()
+        self.assertCountEqual([s["id"] for s in graph["dataSchemas"]], ["template", "variant"])
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                schema = idx.inspect_data_table("template")["unionSchema"]
+                self.assertTrue(schema)
+                self.assertEqual(idx.inspect_data_table("copy2")["unionSchema"], schema)
+                self.assertEqual(idx.get_script_dossier("template")["runtimeClones"], 2)
+                self.assertEqual(idx.get_script_dossier("copy1")["runtimeCloneOf"], "template")
+                self.assertNotIn("runtimeClones", idx.get_script_dossier("variant"))
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
     def test_library_package_filtering_and_runtime_clone_deduplication(self):
         self.fixture.nodes.extend([
             dict(id="pkgs", name="Packages", className="Folder", parentId="root"),
