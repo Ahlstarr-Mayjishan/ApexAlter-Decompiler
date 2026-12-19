@@ -915,6 +915,32 @@ return {}
         self.assertEqual(graph["stats"]["remoteBreakdown"]["exact"], 1)
         self.assertEqual(graph["stats"]["remoteBreakdown"]["inferred"], 2)
 
+    def test_clone_prefers_matching_starter_path_over_identical_templates(self):
+        self.fixture.nodes.extend([
+            dict(id="sg", name="StarterGui", className="StarterGui", parentId=None),
+            dict(id="players", name="Players", className="Players", parentId=None),
+            dict(id="user", name="TestUserA", className="Player", parentId="players"),
+            dict(id="gui", name="PlayerGui", className="PlayerGui", parentId="user"),
+            dict(id="alpha", name="Alpha", className="Folder", parentId="sg"),
+            dict(id="beta", name="Beta", className="Folder", parentId="sg"),
+            dict(id="mounted", name="Beta", className="Folder", parentId="gui"),
+            dict(id="starter", name="StarterPlayer", className="StarterPlayer", parentId=None),
+            dict(id="scripts", name="StarterPlayerScripts", className="StarterPlayerScripts", parentId="starter"),
+            dict(id="running", name="PlayerScripts", className="PlayerScripts", parentId="user"),
+            dict(id="pack", name="StarterPack", className="StarterPack", parentId=None),
+            dict(id="bag", name="Backpack", className="Backpack", parentId="user"),
+        ])
+        for sid, parent in (("storage", "specials"), ("first", "alpha"), ("expected", "beta"), ("copy", "mounted"),
+                            ("client", "scripts"), ("client_copy", "running"), ("tool", "pack"), ("tool_copy", "bag")):
+            self.fixture.add(sid, "Widget", parent, "return 42\n")
+        self.fixture.add("variant", "Widget", "mounted", "return 43\n")
+        graph = self.fixture.write().graph()
+        mapping = graph["dedup"]["canonicalMap"]
+        self.assertEqual(mapping["copy"], "expected")
+        self.assertEqual(mapping["client_copy"], "client")
+        self.assertEqual(mapping["tool_copy"], "tool")
+        self.assertNotIn("variant", mapping)
+
     def test_clone_schema_preserves_query_by_copy(self):
         from potassium_ref_query_pkg.index import GameRefIndex
         self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))

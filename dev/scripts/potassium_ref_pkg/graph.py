@@ -166,6 +166,13 @@ def _is_runtime_clone_path(segments):
     return False
 
 
+_STARTER_PREFIX = {
+    "PlayerGui": ("StarterGui",),
+    "PlayerScripts": ("StarterPlayer", "StarterPlayerScripts"),
+    "Backpack": ("StarterPack",),
+}
+
+
 def _classify_runtime_clones(export):
     """Map runtime-cloned scripts (PlayerGui/Workspace/Backpack/PlayerScripts) to their canonical template node."""
     by_sig = collections.defaultdict(list)
@@ -187,8 +194,16 @@ def _classify_runtime_clones(export):
             key=lambda n: (n.logical, n.id),
         )
         if templates and runtime_copies:
-            canonical = templates[0]
+            # Identical modules can exist in storage and several starter folders.
+            # Index once per signature and retain the sorted tie-break for duplicate paths.
+            by_path = {}
+            for template in templates:
+                by_path.setdefault(tuple(template.segments), template)
             for copy in runtime_copies:
+                canonical = templates[0]
+                if copy.segments[0] == "Players":
+                    path = _STARTER_PREFIX[copy.segments[2]] + tuple(copy.segments[3:])
+                    canonical = by_path.get(path, canonical)
                 if copy.id != canonical.id:
                     clone_to_canonical[copy.id] = canonical.id
                     clone_counts[canonical.id] += 1
