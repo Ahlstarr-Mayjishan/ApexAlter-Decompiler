@@ -485,7 +485,7 @@ class ExportFolder(unittest.TestCase):
 
     def test_regress_cli_checks_coverage_and_hidden_regressions(self):
         def case(i, score):
-            return {"id": f"{i:064x}", "input": "a" * 64, "status": "scored", "score": score}
+            return {"id": f"{i:064x}", "input": "a" * 64, "status": "scored", "score": score, "functionScores": [score]}
         before = [case(1, 1), case(2, 0)]
         after = [case(2, 1), case(1, 0.9)]
         old, new = self.tmp / "old.json", self.tmp / "new.json"
@@ -500,6 +500,19 @@ class ExportFolder(unittest.TestCase):
                 diff = json.loads(stdout.getvalue())
                 self.assertGreater(diff["pairedMeanDelta"], 0)
                 self.assertEqual(diff["exactLost"], 1)
+
+    def test_regress_missing_prototypes_and_example_budget(self):
+        def report(scores):
+            return {"cases": [{"id": "1" * 64, "input": "2" * 64, "status": "scored",
+                               "score": 0.5, "functionScores": scores}]}
+        before = report([None, None, 0.0] + [1.0] * 42)
+        after = report([None, 0.0, None] + [0.5] * 42)
+        fn = rt.regression_report(before, after)["functions"]
+        self.assertEqual((fn["newlyMissing"], fn["recovered"], fn["missingBoth"]), (1, 1, 1))
+        self.assertEqual((fn["regressed"], fn["exactLost"], len(fn["examples"])), (43, 42, 40))
+        for scores in ([0], [], None, [True] * 45, [float("nan")] * 45):
+            with self.assertRaises(ValueError):
+                rt.regression_report(before, report(scores))
 
     def test_regress_rejects_legacy_or_empty_reports(self):
         for bad in ({}, {"cases": []}, {"cases": [{"id": "invalid"}]}):
@@ -720,6 +733,28 @@ class Ensemble(unittest.TestCase):
         self.assertIsNone(res["merged"]["source"])
         self.assertEqual(res["merged"]["score"], res["bestScore"])
 
+    def test_regress_detects_function_loss_under_unchanged_script_score(self):
+        bc = self.tmp / "bc"
+        bc.mkdir()
+        (bc / "private.bin").write_bytes((FIX / "sample.bin").read_bytes())
+        reports = []
+        for i, body in enumerate((self.swapped, self.inverted)):
+            (self.tmp / "private.luau").write_bytes(body)
+            reports.append(rt.score_folder(bc, Path("stub"), [("single", self.tmp)]))
+        self.assertEqual(reports[0]["cases"][0]["score"], reports[1]["cases"][0]["score"])
+        diff = rt.regression_report(*reports)
+        self.assertEqual(diff["counts"], {"unchanged": 1})
+        self.assertEqual(diff["functions"]["regressed"], 1)
+        self.assertEqual(diff["functions"]["improved"], 1)
+        self.assertEqual(diff["functions"]["exactLost"], 1)
+        self.assertEqual(diff["functions"]["examples"][0]["index"], 1)
+        self.assertNotIn("private", json.dumps(diff))
+        files = [self.tmp / f"{i}.json" for i in range(2)]
+        for path, report in zip(files, reports):
+            path.write_text(json.dumps(report), "utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rt.main(["regress", *map(str, files)]), 1)
+
     def test_folder_mode_counts_wins_and_writes_merged_sources(self):
         bc = self.tmp / "bc"
         bc.mkdir()
@@ -740,6 +775,7 @@ class Ensemble(unittest.TestCase):
         totals = json.loads((bc / "roundtrip-folder.json").read_text("utf-8"))["totals"]
         report = json.loads((bc / "roundtrip-folder.json").read_text("utf-8"))
         self.assertEqual(report["cases"][0]["score"], 1.0)
+        self.assertEqual(report["cases"][0]["functionScores"], [1.0] * 4)
         self.assertLess(report["scripts"][0]["bestScore"], 1.0)
         self.assertEqual(totals["fn:total"], 4)
         self.assertEqual(totals["fn:onlyExact:a"], 1)

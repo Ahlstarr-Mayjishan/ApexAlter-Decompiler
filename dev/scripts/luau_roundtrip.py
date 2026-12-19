@@ -29,8 +29,11 @@ Regenerate older folder reports first. Keep filenames stable and use the same
 compiler and scoring settings. Only identical bytecode with the same filename
 contributes to pairedMeanDelta. Change indices refer to the zero-based cases
 arrays, including skipped inputs. Exit 1 for a score drop or lost result, even
-if the mean improves. Exit 2 for invalid reports, no paired scores, missing or
+if the mean improves or only an individual function regresses. Exit 2 for invalid reports, no paired scores, missing or
 changed inputs, or unresolved cases. New scored cases are reported separately.
+For paired scripts, functionScores uses the original zero-based prototype
+index, with null for a missing match. Function totals cover paired scripts only.
+The first 40 regression examples reference case positions and prototype indices.
 The comparison measures round-trip similarity, not runtime equivalence.
 
 
@@ -1715,8 +1718,16 @@ def score_folder(
         _tally(totals, result)
         # The fallback source is still available for inspection when every
         # candidate failed, but its position in the input list earns no win.
-        if any(c["candidate"] == result["best"] and not c.get("error") for c in result["candidates"]):
-            case.update(status="scored", score=(result.get("merged") or {}).get("score", result["bestScore"]))
+        winner = next((c for c in result["candidates"] if c["candidate"] == result["best"] and not c.get("error")), None)
+        if winner is not None:
+            final = result.get("merged") or {}
+            # The original prototype indices are stable across candidates, traversal order is not.
+            functions = final.get("functions") or winner["functions"]
+            scores = [None] * len(orig.protos)
+            for fn in functions:
+                if fn.get("reason") != "missing-in-candidate":
+                    scores[fn["index"]] = fn["score"]
+            case.update(status="scored", score=final.get("score", result["bestScore"]), functionScores=scores)
             totals["scriptWin:" + result["best"]] += 1
         else:
             case["status"] = "noWinner"
@@ -1744,6 +1755,11 @@ def regression_report(before: dict, after: dict) -> dict:
             if row.get("status") == "scored":
                 if type(score) not in (float, int) or not 0 <= score <= 1:
                     raise ValueError("Invalid case score")
+                scores = row.get("functionScores")
+                if not isinstance(scores, list) or not scores or any(
+                    v is not None and (type(v) not in (float, int) or not 0 <= v <= 1) for v in scores
+                ):
+                    raise ValueError("Invalid or missing function scores; regenerate folder reports")
             elif row.get("status") not in ("noWinner", "noCandidate", "unreadableBytecode") or score is not None:
                 raise ValueError("Invalid case status")
             by_id[row["id"]] = (i, row)
@@ -1752,6 +1768,8 @@ def regression_report(before: dict, after: dict) -> dict:
     old, new = inventory(before), inventory(after)
     counts = Counter()
     changes = []
+    functions = {"compared": 0, "regressed": 0, "improved": 0, "exactLost": 0,
+                 "newlyMissing": 0, "recovered": 0, "missingBoth": 0, "examples": []}
     paired = exact_lost = 0
     delta = 0.0
     for key in sorted(old.keys() | new.keys()):
@@ -1772,13 +1790,30 @@ def regression_report(before: dict, after: dict) -> dict:
             paired += 1
             delta += y - x
             kind = "regressed" if y < x else "improved" if y > x else "unchanged"
+            prior, current = left["functionScores"], right["functionScores"]
+            if len(prior) != len(current):
+                raise ValueError("Prototype count mismatch for identical bytecode")
+            for index, (a, b) in enumerate(zip(prior, current)):
+                if a is None:
+                    functions["missingBoth" if b is None else "recovered"] += 1
+                    continue
+                functions["compared"] += 1
+                if b is None or b < a:
+                    functions["regressed"] += 1
+                    functions["newlyMissing"] += int(b is None)
+                    functions["exactLost"] += int(a == EXACT)
+                    if len(functions["examples"]) < 40:
+                        functions["examples"].append({"beforeIndex": oi, "afterIndex": ni, "index": index,
+                                                      "beforeScore": a, "afterScore": b})
+                elif b > a:
+                    functions["improved"] += 1
         counts[kind] += 1
         if kind in ("lost", "regressed") and x == EXACT:
             exact_lost += 1
         if kind != "unchanged":
             changes.append({"kind": kind, "beforeIndex": oi, "afterIndex": ni, "beforeScore": x, "afterScore": y,
                             "beforeStatus": left.get("status"), "afterStatus": right.get("status")})
-    return {"counts": dict(sorted(counts.items())), "paired": paired, "exactLost": exact_lost,
+    return {"counts": dict(sorted(counts.items())), "functions": functions, "paired": paired, "exactLost": exact_lost,
             "pairedMeanDelta": round(delta / paired, 8) if paired else None, "changes": changes}
 
 
@@ -1951,7 +1986,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(diff, indent=1))
         counts = diff["counts"]
-        if "regressed" in counts or "lost" in counts:
+        if "regressed" in counts or "lost" in counts or diff["functions"]["regressed"]:
             return 1
         return 2 if not diff["paired"] or counts.keys() & {"removed", "changedInput", "unscored", "addedUnscored"} else 0
 
