@@ -16,13 +16,26 @@ Line numbers and local names are ignored: Roblox bytecode has no local names and
 decompiled code never keeps the original lines. Moves between registers and
 compiler hints (FASTCALL, COVERAGE, CAPTURE ...) are ignored too.
 
-Commands (stdout prints counts only, never source text or names):
+Commands (regress prints JSON with case positions, never source text or names):
 
     check  BYTECODE SOURCE                score one decompiled file
     pick   BYTECODE SOURCE [SOURCE...]    score several candidates, name the best
     export EXPORT_DIR [--alt NAME=DIR]... score a Native Exporter folder
     types  BYTECODE_OR_DIR...             list parameter and local types kept in bytecode
     folder BYTECODE_DIR --alt NAME=DIR... score a folder of .bin files (bench)
+    regress BEFORE.json AFTER.json         compare two folder reports without compiling
+
+Regenerate older folder reports first. Keep filenames stable and use the same
+compiler and scoring settings. Only identical bytecode with the same filename
+contributes to pairedMeanDelta. Change indices refer to the zero-based cases
+arrays, including skipped inputs. Exit 1 for a score drop or lost result, even
+if the mean improves or only an individual function regresses. Exit 2 for invalid reports, no paired scores, missing or
+changed inputs, or unresolved cases. New scored cases are reported separately.
+For paired scripts, functionScores uses the original zero-based prototype
+index, with null for a missing match. Function totals cover paired scripts only.
+The first 40 regression examples reference case positions and prototype indices.
+The comparison measures round-trip similarity, not runtime equivalence.
+
 
 Per-function ensemble: every result has a ``functions`` table with, for each
 original function, the winning candidate, its score, the runner-up, the margin,
@@ -1680,9 +1693,14 @@ def score_folder(
     """
     totals = Counter()
     scripts = []
+    cases = []
     for bc_path in sorted(p for p in folder.iterdir() if p.suffix in BYTECODE_SUFFIXES and p.is_file()):
+        raw = bc_path.read_bytes()
+        case = {"id": hashlib.sha256(bc_path.name.encode("utf-8", "surrogatepass")).hexdigest(),
+                "input": hashlib.sha256(raw).hexdigest(), "status": "unreadableBytecode"}
+        cases.append(case)
         try:
-            orig = parse(bc_path.read_bytes())
+            orig = parse(raw)
         except DecodeError:
             totals["unreadableBytecode"] += 1
             continue
@@ -1691,6 +1709,7 @@ def score_folder(
         for name in missing:
             totals["noOutput:" + name] += 1
         if not candidates:
+            case["status"] = "noCandidate"
             totals["noCandidate"] += 1
             continue
         result = pick(orig, compiler, candidates, merge=merge)
@@ -1699,16 +1718,103 @@ def score_folder(
         _tally(totals, result)
         # The fallback source is still available for inspection when every
         # candidate failed, but its position in the input list earns no win.
-        if any(c["candidate"] == result["best"] and not c.get("error") for c in result["candidates"]):
+        winner = next((c for c in result["candidates"] if c["candidate"] == result["best"] and not c.get("error")), None)
+        if winner is not None:
+            final = result.get("merged") or {}
+            # The original prototype indices are stable across candidates, traversal order is not.
+            functions = final.get("functions") or winner["functions"]
+            scores = [None] * len(orig.protos)
+            for fn in functions:
+                if fn.get("reason") != "missing-in-candidate":
+                    scores[fn["index"]] = fn["score"]
+            case.update(status="scored", score=final.get("score", result["bestScore"]), functionScores=scores)
             totals["scriptWin:" + result["best"]] += 1
         else:
+            case["status"] = "noWinner"
             totals["scriptNoWinner"] += 1
         if out is not None:
             out.mkdir(parents=True, exist_ok=True)
             best_source = merged_source or dict(candidates).get(result["best"])
             if best_source is not None:
                 (out / f"{bc_path.stem}.luau").write_bytes(best_source)
-    return {"schema": SCHEMA, "totals": dict(sorted(totals.items())), "scripts": scripts}
+    return {"schema": SCHEMA, "totals": dict(sorted(totals.items())), "scripts": scripts, "cases": cases}
+
+
+def regression_report(before: dict, after: dict) -> dict:
+    """Compare final scores on identical folder inputs. Indices are zero-based positions in cases."""
+    def inventory(report):
+        rows = report.get("cases") if isinstance(report, dict) else None
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("Regenerate both nonempty folder reports with case fingerprints")
+        by_id = {}
+        for i, row in enumerate(rows):
+            if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and re.fullmatch("[0-9a-f]{64}", row[k])
+                                                    for k in ("id", "input")) or row["id"] in by_id:
+                raise ValueError("Invalid or duplicate case fingerprint")
+            score = row.get("score")
+            if row.get("status") == "scored":
+                if type(score) not in (float, int) or not 0 <= score <= 1:
+                    raise ValueError("Invalid case score")
+                scores = row.get("functionScores")
+                if not isinstance(scores, list) or not scores or any(
+                    v is not None and (type(v) not in (float, int) or not 0 <= v <= 1) for v in scores
+                ):
+                    raise ValueError("Invalid or missing function scores; regenerate folder reports")
+            elif row.get("status") not in ("noWinner", "noCandidate", "unreadableBytecode") or score is not None:
+                raise ValueError("Invalid case status")
+            by_id[row["id"]] = (i, row)
+        return by_id
+
+    old, new = inventory(before), inventory(after)
+    counts = Counter()
+    changes = []
+    functions = {"compared": 0, "regressed": 0, "improved": 0, "exactLost": 0,
+                 "newlyMissing": 0, "recovered": 0, "missingBoth": 0, "examples": []}
+    paired = exact_lost = 0
+    delta = 0.0
+    for key in sorted(old.keys() | new.keys()):
+        oi, left = old.get(key, (None, {}))
+        ni, right = new.get(key, (None, {}))
+        x, y = left.get("score"), right.get("score")
+        if oi is None:
+            kind = "added" if y is not None else "addedUnscored"
+        elif ni is None:
+            kind = "removed"
+        elif left["input"] != right["input"]:
+            kind = "changedInput"
+        elif x is None:
+            kind = "unscored" if y is None else "recovered"
+        elif y is None:
+            kind = "lost"
+        else:
+            paired += 1
+            delta += y - x
+            kind = "regressed" if y < x else "improved" if y > x else "unchanged"
+            prior, current = left["functionScores"], right["functionScores"]
+            if len(prior) != len(current):
+                raise ValueError("Prototype count mismatch for identical bytecode")
+            for index, (a, b) in enumerate(zip(prior, current)):
+                if a is None:
+                    functions["missingBoth" if b is None else "recovered"] += 1
+                    continue
+                functions["compared"] += 1
+                if b is None or b < a:
+                    functions["regressed"] += 1
+                    functions["newlyMissing"] += int(b is None)
+                    functions["exactLost"] += int(a == EXACT)
+                    if len(functions["examples"]) < 40:
+                        functions["examples"].append({"beforeIndex": oi, "afterIndex": ni, "index": index,
+                                                      "beforeScore": a, "afterScore": b})
+                elif b > a:
+                    functions["improved"] += 1
+        counts[kind] += 1
+        if kind in ("lost", "regressed") and x == EXACT:
+            exact_lost += 1
+        if kind != "unchanged":
+            changes.append({"kind": kind, "beforeIndex": oi, "afterIndex": ni, "beforeScore": x, "afterScore": y,
+                            "beforeStatus": left.get("status"), "afterStatus": right.get("status")})
+    return {"counts": dict(sorted(counts.items())), "functions": functions, "paired": paired, "exactLost": exact_lost,
+            "pairedMeanDelta": round(delta / paired, 8) if paired else None, "changes": changes}
 
 
 def write_best(
@@ -1861,7 +1967,28 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--out", type=Path, help="report path (default ROOT/roundtrip-folder.json)")
     f.add_argument("--write-merged", type=Path, metavar="OUT_DIR", help="write the chosen source per file")
     f.add_argument("--no-merge", action="store_true")
+    r = sub.add_parser("regress", help="compare folder reports: 0 clean, 1 regression/lost score, 2 incomplete or invalid")
+    r.add_argument("before", type=Path)
+    r.add_argument("after", type=Path)
     args = ap.parse_args(argv)
+
+    if args.cmd == "regress":
+        try:
+            diff = regression_report(*(json.loads(p.read_text("utf-8")) for p in (args.before, args.after)))
+        except OSError:
+            print("Cannot read both folder reports", file=sys.stderr)
+            return 2
+        except (UnicodeError, json.JSONDecodeError):
+            print("Invalid report encoding or JSON", file=sys.stderr)
+            return 2
+        except ValueError as exc:
+            print(f"Cannot compare reports: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(diff, indent=1))
+        counts = diff["counts"]
+        if "regressed" in counts or "lost" in counts or diff["functions"]["regressed"]:
+            return 1
+        return 2 if not diff["paired"] or counts.keys() & {"removed", "changedInput", "unscored", "addedUnscored"} else 0
 
     if args.cmd == "types":
         report = type_report(_bytecode_files(args.paths))
