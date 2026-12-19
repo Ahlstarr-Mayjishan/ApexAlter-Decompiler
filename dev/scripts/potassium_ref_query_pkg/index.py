@@ -1094,12 +1094,34 @@ class GameRefIndex:
 
     def _health_summary(self) -> dict:
         health = self._meta("decompileHealth", {}) or {}
+        total = health.get("uniqueScripts", 0)
+        counts = health.get("provenanceCounts") or {}
+        missing = health.get("missingSourceCount")
+        coverage = health.get("sourceCoverage")
+        score = health.get("decompiledReadability")
+        # Older exports only stored the overall mean. Recover the source-only
+        # mean from complete, clone-free scores, never from a rounded average.
+        if missing is None and counts and sum(counts.values()) == total:
+            missing = counts.get("missing-source", 0)
+        if missing is not None and total:
+            sourced = total - missing
+            if coverage is None:
+                coverage = round(100 * sourced / total, 1)
+            if score is None and sourced:
+                clones = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+                scores = [row.get("readabilityScore") for sid, row in (health.get("perScript") or {}).items()
+                          if sid not in clones and row.get("provenance") != "missing-source"]
+                if len(scores) == sourced and None not in scores:
+                    score = round(sum(scores) / sourced, 1)
         return {
-            "uniqueScripts": health.get("uniqueScripts", 0),
+            "uniqueScripts": total,
             "averageReadability": health.get("averageReadability", 0.0),
-            "provenanceCounts": health.get("provenanceCounts") or {},
+            "decompiledReadability": score,
+            "sourceCoverage": coverage,
+            "missingSourceCount": missing,
+            "provenanceCounts": counts,
             "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
-            "lowReadabilityCritical": len(health.get("lowReadabilityCritical") or []),
+            "lowReadabilityCritical": health.get("lowReadabilityCriticalCount", len(health.get("lowReadabilityCritical") or [])),
         }
 
     def _client_pacing_line(self) -> str | None:
@@ -1854,15 +1876,19 @@ class GameRefIndex:
         lim = max(1, min(int(limit), 80))
         missing = health.get("missingOrFallback") or []
         low = health.get("lowReadabilityCritical") or []
+        # Query filters apply to the stored examples, which may be capped.
+        scope = {
+            "missingOrFallbackIndexed": len(missing),
+            "lowReadabilityCriticalIndexed": len(low),
+            "lowReadabilityCriticalTotal": health.get("lowReadabilityCriticalCount"),
+        }
         if q:
             missing = [x for x in missing if q in x.get("logicalPath", "").lower() or q in x.get("provenance", "").lower()]
             low = [x for x in low if q in x.get("logicalPath", "").lower() or q in x.get("provenance", "").lower()]
         return {
-            "uniqueScripts": health.get("uniqueScripts", 0),
-            "averageReadability": health.get("averageReadability", 0.0),
+            **self._health_summary(),
+            "filterScope": scope,
             "totalAnonLocals": health.get("totalAnonLocals", 0),
-            "provenanceCounts": health.get("provenanceCounts") or {},
-            "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
             "familyResolution": (self._meta("networkArchitecture", {}) or {}).get("familyResolution") or {},
             "missingOrFallback": missing[:lim],
             "lowReadabilityCritical": low[:lim],
