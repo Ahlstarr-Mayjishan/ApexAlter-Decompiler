@@ -240,7 +240,7 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def stage_input(live, stage):
+def stage_input(live, stage, file_hashes=None, pending=None):
     """Build a compacted, immutable-sources native input under `stage`. Returns (scripts, remotes)."""
     scripts = compact_scripts(read_jsonl(live / "manifest.partial.jsonl"))
     remotes = compact_remotes(read_jsonl(live / "remotes.partial.jsonl"))
@@ -257,6 +257,7 @@ def stage_input(live, stage):
     meta.update({"schemaVersion": 2, "format": "potassium-native-export", "formatVersion": 1})
     write_atomic(stage / "manifest.json", dumps(meta) + "\n")
     kept = []
+    staged_files = set()
     for record in scripts:
         for field in ("sourceFile", "bytecodeFile"):
             rel = record.get(field)
@@ -268,10 +269,19 @@ def stage_input(live, stage):
                 continue
             src, dst = live / rel, stage / rel
             if not src.is_file():
+                if pending is not None:
+                    pending.add(src)
                 record.pop(field, None)  # file not flushed yet; treat as not available this generation
                 continue
-            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
-                shutil.copyfile(src, dst)
+            if dst in staged_files:
+                continue
+            staged_files.add(dst)
+            # Paths may be reused after a reset, even for different data of the same size.
+            data = src.read_bytes()
+            if not dst.is_file() or dst.read_bytes() != data:
+                dst.write_bytes(data)
+            if file_hashes is not None:
+                file_hashes[rel] = hashlib.sha256(data).digest()
         if record.get("status") == "decompiled" and not record.get("sourceFile"):
             continue  # source still being written; picked up next generation
         kept.append(record)
@@ -404,9 +414,13 @@ def write_evidence_overlay(live, out, place_id, session, log=None):
     return rev
 
 
-def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None):
+def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None, build_cache=None):
     stage = out / "_stage"
-    scripts, remotes = stage_input(live, stage)
+    fingerprint = {}
+    pending = set()
+    scripts, remotes = stage_input(live, stage, fingerprint, pending)
+    if build_cache is not None:
+        build_cache["pending"] = pending
     stream = read_jsonl(live / "evidence.partial.jsonl")
     shape_per, merged, time_per, merged_time, folded = carry_totals(out, place_id, session, stream)
     merged_listeners = compact_listeners(listener_base(out, place_id) + stream)
@@ -421,6 +435,18 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
         return ABORTED
     if not scripts and not remotes:
         return None
+    if build_cache is not None:
+        # Only reuse an intact generation published by this receiver. Include folded
+        # evidence and metadata, so a repeated journal line cannot hide a real change.
+        for filename in ("manifest.json", "manifest.partial.jsonl", "remotes.partial.jsonl", "live-evidence.json"):
+            fingerprint[filename] = hashlib.sha256((stage / filename).read_bytes()).digest()
+        published = read_json(out / "live-status.json")
+        previous_name = build_cache.get("workspace")
+        if (not suppress_diff and previous_name and published.get("workspace") == previous_name
+                and (out / previous_name).is_dir() and published.get("evidenceRev") == published.get("evidenceFolded")
+                and build_cache["identity"] == (live, session, place_id, fingerprint)):
+            log("compacted input unchanged; keeping current generation")
+            return None
     number = next_generation(out)
     name = f"gen-{number:06d}"
     target = out / name
@@ -469,6 +495,8 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
         write_carry(out, place_id, session, shape_per, staged, staged_listeners, time_per, staged_timing, folded)
     for old in sorted(out.glob("gen-[0-9][0-9][0-9][0-9][0-9][0-9]"))[:-keep]:
         shutil.rmtree(old, ignore_errors=True)  # best effort: a reader may still hold a file open
+    if build_cache is not None:
+        build_cache.update(workspace=name, identity=(live, session, place_id, fingerprint))
     return status
 
 
@@ -476,7 +504,11 @@ def signature(live):
     parts = []
     for name in ("manifest.partial.jsonl", "remotes.partial.jsonl", "evidence.partial.jsonl"):
         path = live / name
-        parts.append(path.stat().st_size if path.is_file() else -1)
+        try:
+            stat = path.stat()
+            parts.append((stat.st_size, stat.st_mtime_ns))
+        except FileNotFoundError:
+            parts.append(None)
     return tuple(parts)
 
 
@@ -528,6 +560,7 @@ class LiveReceiver:
         self.base, self.live, self.out, self.exe, self.keep = Path(base), Path(base), out, exe, keep
         self.quiet, self.max_wait, self.log, self.once = quiet, max_wait, log, once
         self.build = build or build_generation
+        self.build_cache = {}
         self.overlay_interval = overlay_interval
         self.last_overlay = None
         self.overlays = 0
@@ -546,6 +579,7 @@ class LiveReceiver:
     def _begin_reset(self, now, text):
         self.resets += 1
         self.pending_reset = True
+        self.build_cache.clear()
         self.waiting, self.wait_start = True, now
         self.built = None
         self.dirty_since = None
@@ -575,7 +609,7 @@ class LiveReceiver:
         session, place, phase = self._identity()
         if place is not None:
             self.place_id = place
-        size = current[0]
+        size = current[0][0] if current[0] else -1
         shrank = self.prev_size is not None and size >= 0 and size < self.prev_size
         changed_session = session is not None and self.session is not None and session != self.session
         if changed_session or shrank:
@@ -583,21 +617,27 @@ class LiveReceiver:
         if session is not None:
             self.session = session
         self.prev_size = size
+        # A late file can arrive after the final journal append. Poll only
+        # unresolved paths and debounce their arrival like a manifest change.
+        pending = self.build_cache.get("pending")
+        if pending and any(path.is_file() for path in pending):
+            self.build_cache.pop("pending")
+            self.built = self.seen = None
         if current != self.seen:
             self.seen, self.last_change = current, now
         if self.wait_start is None:
             self.wait_start = now
         # Only manifest/remotes changes need a rebuild once a generation exists; evidence alone goes through the overlay.
         key = slice(None) if self.built is None else slice(0, 2)
-        dirty = current[key] != (self.built or ())[key] and current != (-1, -1, -1)
-        self.dirty_since = (self.dirty_since or now) if dirty else None
+        dirty = current[key] != (self.built or ())[key] and any(current)
+        self.dirty_since = (now if self.dirty_since is None else self.dirty_since) if dirty else None
         if not dirty:
             if (self.built is not None and not self.once and not self.waiting and not self.pending_reset
                     and current[2] != self.built[2] and now - (self.last_overlay if self.last_overlay is not None else -1e9) >= self.overlay_interval):
                 self.last_overlay = now
                 if write_evidence_overlay(self.live, self.out, self.place_id, self.session, self.log) is not None:
                     self.overlays += 1
-                    self.built = current[:2] + (current[2],)  # evidence size now reflected by the overlay
+                    self.built = current  # evidence revision now reflected by the overlay
             return None
         quiet_for = now - self.last_change
         if self.once:
@@ -614,7 +654,8 @@ class LiveReceiver:
         self.dirty_since = None
         status = self.build(self.live, self.out, self.exe, self.keep, self.log, suppress_diff=self.pending_reset, session=self.session,
                             place_id=self.place_id, resets=self.resets, reason="reset" if self.pending_reset else "update",
-                            expected_session=self.session, expected_size=current[0])
+                            expected_session=self.session, expected_size=size,
+                            **({"build_cache": self.build_cache} if self.build is build_generation else {}))
         if status == ABORTED:
             return None  # stay dirty; the next step sees the new session/size and starts the reset normally
         self.built = current

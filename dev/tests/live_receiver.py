@@ -1,5 +1,6 @@
 """Unit tests for scripts/potassium_live.py (no executor, no game, no network beyond loopback)."""
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -153,6 +154,70 @@ class ReceiverStateTests(unittest.TestCase):
     def status_file(self):
         return json.loads((self.out / "live-status.json").read_text(encoding="utf-8"))
 
+    def test_duplicate_input_skips_conversion(self):
+        agent = FakeAgent(self.base)
+        agent.stream(1)
+        agent.status("steady")
+        rx = self.receiver()
+        self.assertEqual(self.tick(rx)["generation"], 1)
+        journal = self.base / "manifest.partial.jsonl"
+        journal.write_bytes(journal.read_bytes() * 2)
+        self.assertEqual(self.run_for(rx, 3), [])
+        self.assertEqual(len(self.builds), 1)
+        self.assertEqual(self.status_file()["generation"], 1)
+        agent.stream(1)
+        self.assertEqual(self.run_for(rx, 3)[0]["scripts"], 2)
+
+    def test_same_size_replacement(self):
+        agent = FakeAgent(self.base)
+        agent.stream(1)
+        agent.status("steady")
+        rx = self.receiver()
+        self.tick(rx)
+        src = next((self.base / "sources").glob("*.luau"))
+        src.write_bytes(src.read_bytes().replace(b"1", b"2"))
+        journal = self.base / "manifest.partial.jsonl"
+        journal.write_bytes(journal.read_bytes() * 2)
+        self.assertEqual(self.run_for(rx, 3)[0]["generation"], 2)
+        self.assertEqual((self.out / "_stage" / "sources" / src.name).read_bytes(), src.read_bytes())
+
+    def test_same_length_manifest_rewrite_and_missing_generation(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx, scripts=1)
+        journal = self.base / "manifest.partial.jsonl"
+        stamp = journal.stat().st_mtime_ns
+        journal.write_bytes(journal.read_bytes().replace(b'"rev": 1', b'"rev": 2'))
+        os.utime(journal, ns=(stamp, stamp + 2_000_000_000))
+        self.assertEqual(self.run_for(rx, 3)[0]["generation"], 2)
+        previous = self.out / self.status_file()["workspace"]
+        previous.rename(self.out / "unavailable")
+        journal.write_bytes(journal.read_bytes() * 2)
+        self.assertEqual(len(self.run_for(rx, 3)), 1)
+        self.assertEqual(len(self.builds), 3)
+
+    def test_duplicate_journal_with_new_evidence_is_not_discarded(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx, scripts=1)
+        journal = self.base / "manifest.partial.jsonl"
+        journal.write_bytes(journal.read_bytes() * 2)
+        self.add_evidence(agent, 3)
+        self.assertEqual(self.run_for(rx, 3)[0]["liveEvidence"], 1)
+
+    def test_late_source_recovers_without_another_journal_append(self):
+        agent = FakeAgent(self.base)
+        agent.stream(2)
+        agent.status("steady")
+        src = next((self.base / "sources").glob("*.luau"))
+        src.unlink()
+        rx = self.receiver()
+        self.assertEqual(self.tick(rx)["scripts"], 1)
+        self.assertEqual(self.run_for(rx, 3), [])
+        src.write_bytes(b"return 2")
+        self.assertEqual([g["scripts"] for g in self.run_for(rx, 4)], [2])
+        self.assertEqual(len(self.builds), 2)
+
     def test_no_build_before_steady(self):
         agent = FakeAgent(self.base)
         rx = self.receiver()
@@ -241,13 +306,13 @@ class ReceiverStateTests(unittest.TestCase):
         agent.status("steady")
         original, fired = live.stage_input, []
 
-        def racing(live_dir, stage):
+        def racing(live_dir, stage, *args):
             if not fired:
                 fired.append(1)  # agent restarts after the step read its identity, before staging
                 agent.start("eeeeeeee-5555")
                 agent.stream(2)
                 agent.status("initial")
-            return original(live_dir, stage)
+            return original(live_dir, stage, *args)
 
         live.stage_input = racing
         self.addCleanup(lambda: setattr(live, "stage_input", original))
