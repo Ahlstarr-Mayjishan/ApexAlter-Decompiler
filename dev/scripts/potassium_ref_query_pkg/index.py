@@ -1869,14 +1869,56 @@ class GameRefIndex:
             "classes": matched[:lim],
         }
 
+    def _health_candidates(self, health):
+        """Expand capped graph previews once per index, including legacy snapshots."""
+        cached = getattr(self, "_health_candidates_cache", None)
+        if cached is not None and cached[0] is health:
+            return cached[1:]
+        missing = health.get("missingOrFallback") or []
+        low = health.get("lowReadabilityCritical") or []
+        more_missing = health.get("missingOrFallbackCount", len(missing)) > len(missing)
+        total_low = health.get("lowReadabilityCriticalCount")
+        more_low = len(low) == 40 if total_low is None else total_low > len(low)
+        if not (more_missing or more_low):
+            return missing, low
+
+        seen = {r["id"] for r in missing + low}
+        clones = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+        ranks = {h["id"]: (i, h.get("inDegree", 0)) for i, h in enumerate(self._meta("hubs", []) or [], 1)}
+        extra_missing, extra_low = [], []
+        for sid, row in (health.get("perScript") or {}).items():
+            if sid in seen or sid in clones:
+                continue
+            provenance = row.get("provenance")
+            fallback = provenance in {"missing-source", "pass4-bytecode-disasm"}
+            if fallback:
+                if not more_missing:
+                    continue
+            elif (not more_low or row.get("isLibrary") or row.get("readabilityScore", 100) >= 75
+                  or row.get("lineCount", 0) < 30):
+                continue
+            node = self._node_lookup(sid)
+            if not node or node.get("runtimeCloneOf") is not None:
+                continue
+            rank, degree = ranks.get(sid, (None, 0))
+            item = {"id": sid, "logicalPath": node["logicalPath"], "readableFile": node.get("readableFile"),
+                    "provenance": provenance, "hubRank": rank, "inDegree": degree}
+            if fallback:
+                extra_missing.append({**item, "context": row.get("context")})
+            else:
+                extra_low.append({**item, "readabilityScore": row["readabilityScore"],
+                                  "lineCount": row["lineCount"], "anonLocals": row.get("anonLocals", 0)})
+        extra_missing.sort(key=lambda r: (-r["inDegree"], r["logicalPath"], r["id"]))
+        extra_low.sort(key=lambda r: (-r["inDegree"], r["readabilityScore"], -r["anonLocals"], r["logicalPath"], r["id"]))
+        self._health_candidates_cache = (health, missing + extra_missing, low + extra_low)
+        return self._health_candidates_cache[1:]
+
     def get_decompile_health(self, query: str = "", limit: int = 30) -> dict:
         """Audit decompilation coverage, provenance, and critical low-readability / fallback scripts."""
         health = self._meta("decompileHealth", {}) or {}
         q = query.strip().lower()
         lim = max(1, min(int(limit), 80))
-        missing = health.get("missingOrFallback") or []
-        low = health.get("lowReadabilityCritical") or []
-        # Query filters apply to the stored examples, which may be capped.
+        missing, low = self._health_candidates(health)
         scope = {
             "missingOrFallbackIndexed": len(missing),
             "lowReadabilityCriticalIndexed": len(low),

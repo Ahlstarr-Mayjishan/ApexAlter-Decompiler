@@ -2077,6 +2077,39 @@ return {}
         self.assertLessEqual(len(gb_md.encode("utf-8")), ref.PAGE_BYTES)
 
 
+    def test_health_search_beyond_preview(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        for i in range(62):
+            self.fixture.add(f"m{i}", f"Missing{i:02}", "root", "return 1", status="failed")
+        noisy = "".join(f"local v{i} = {i}\n" for i in range(35))
+        for i in range(42):
+            self.fixture.add(f"c{i}", f"Critical{i:02}", "specials", noisy)
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        self.fixture.add("copy", "Critical41", "world", noisy)
+        graph = self.fixture.write().graph()
+        self.assertEqual(graph["dedup"]["canonicalMap"]["copy"], "c41")
+        health = graph["decompileHealth"]
+        self.assertEqual(len(health["missingOrFallback"]), 60)
+        self.assertEqual(len(health["lowReadabilityCritical"]), 40)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for query, bucket, expected in (("missing61", "missingOrFallback", "m61"),
+                                                ("CRITICAL41", "lowReadabilityCritical", "c41")):
+                    result = _dispatch_tool(idx, "lookup", {"section": "health", "query": query, "limit": 1})
+                    self.assertEqual([x["id"] for x in result[bucket]], [expected])
+                full = idx.get_decompile_health(limit=80)
+                self.assertEqual(len(full["missingOrFallback"]), 62)
+                self.assertEqual(len(full["lowReadabilityCritical"]), 42)
+                self.assertEqual(full["missingOrFallback"][:60], health["missingOrFallback"])
+                self.assertEqual(full["lowReadabilityCritical"][:40], health["lowReadabilityCritical"])
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
     def test_health_cache_distinguishes_failed_exports(self):
         for reverse in (False, True):
             ws = Fixture(self.base / str(reverse))
