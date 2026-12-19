@@ -26,7 +26,10 @@ Commands (stdout prints counts only, never source text or names):
 
 Per-function ensemble: every result has a ``functions`` table with, for each
 original function, the winning candidate, its score, the runner-up, the margin,
-which candidates compile back exactly, and a confidence (high/medium/low/none).
+which candidates score exactly, and a confidence (high/medium/low/none).
+selectedScore and selectedConfidence describe the actual selected output after
+any swaps. selectedReason explains evidence gaps. These are similarity bands,
+not probabilities or proof of equivalent runtime behaviour.
 With ``--merge`` (``pick``, ``export``) or by default (``folder``), the best
 script is patched with each function that another candidate got right: the
 function's text is spliced in, captured locals are renamed to the base script's
@@ -1064,6 +1067,9 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
     }
     if merge and best is not None and len(results) > 1:
         out["merged"] = merge_functions(orig, compiler, candidates, results, best, table)
+    if best is not None:
+        merged = out.get("merged") or {}
+        _annotate_selected(table, merged if merged.get("functions") else results[best])
     return out
 
 
@@ -1104,8 +1110,7 @@ def _lex(text: str):
 
 
 def confidence(score: float, agree: int) -> str:
-    """high: compiles back to the same bytecode (and another decompiler agrees, or nothing better exists);
-    medium: close; low: differs; none: far or nothing compiled."""
+    """Similarity band. Candidate agreement is reported separately in exactBy."""
     if score >= EXACT:
         return "high"
     if score >= CLOSE:
@@ -1113,6 +1118,33 @@ def confidence(score: float, agree: int) -> str:
     if score >= DIFFERS:
         return "low"
     return "none"
+
+
+def _annotate_selected(table: list[dict], selected: dict) -> None:
+    """Keep best-per-function rankings separate from what the selected script contains."""
+    by_index = {f["index"]: f for f in selected["functions"]}
+    error = selected.get("error")
+    if error:
+        # Only fixed categories may appear in aggregate counters.
+        failure = {"compile-timeout": "compile-timeout", "compile-launch-error": "compile-launch-error",
+                   "recompiled bytecode unreadable": "unreadable-bytecode"}.get(error.split(":", 1)[0], "compile-error")
+    for row in table:
+        fn = by_index.get(row["index"])
+        if error:
+            reason = failure
+        elif fn is None or fn.get("reason") == "missing-in-candidate":
+            reason = "missing-in-candidate"
+        elif fn.get("reason") == "undeclared-local":
+            reason = "undeclared-local"
+        elif fn.get("evidence") == "insufficient" or fn.get("reason") == "insufficient-evidence":
+            reason = "insufficient-evidence"
+        else:
+            reason = None
+        score = None if error or reason == "missing-in-candidate" else fn["score"]
+        row["selectedScore"] = score
+        row["selectedConfidence"] = "none" if reason else confidence(score, 0)
+        if reason:
+            row["selectedReason"] = reason
 
 
 def function_table(results: list[dict]) -> list[dict]:
@@ -1558,6 +1590,9 @@ def _tally(totals: Counter, result: dict) -> None:
         totals["pick:trust"] += 1  # no exact candidate; kept the trusted decompiler's output
     for row in result["functions"]:
         totals["fn:total"] += 1
+        totals["selectedConfidence:" + row["selectedConfidence"]] += 1
+        if row.get("selectedReason"):
+            totals["selectedReason:" + row["selectedReason"]] += 1
         if row["winner"] and row["margin"] == 0:
             totals["fn:tie"] += 1  # first candidate keeps it, but nobody "won"
         elif row["winner"]:

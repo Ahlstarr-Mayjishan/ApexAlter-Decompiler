@@ -612,6 +612,44 @@ class Ensemble(unittest.TestCase):
         body = "(p) u1 = u1 + p.u1 + t:u1(u1) return u1 end"
         self.assertEqual(rt._rename(body, {"u1": "v1"}), "(p) v1 = v1 + p.u1 + t:u1(v1) return v1 end")
 
+    def test_selected_confidence_tracks_actual_output(self):
+        from collections import Counter
+
+        inputs = [("a", self.inverted), ("b", self.swapped)]
+        result = rt.pick(load("sample.bin"), Path("stub"), inputs)
+        loop = next(row for row in result["functions"] if row["name"] == "loop")
+        self.assertEqual((result["best"], loop["winner"], loop["confidence"]), ("a", "b", "high"))
+        self.assertEqual(loop["selectedConfidence"], "medium")
+        self.assertLess(loop["selectedScore"], loop["score"])
+        totals = Counter()
+        rt._tally(totals, result)
+        self.assertEqual(totals["selectedConfidence:high"], 3)
+        self.assertEqual(totals["selectedConfidence:medium"], 1)
+        merged = rt.pick(load("sample.bin"), Path("stub"), inputs, merge=True)
+        self.assertTrue(all(f["selectedConfidence"] == "high" for f in merged["functions"]))
+        self.assertTrue(all(f["selectedScore"] == 1 for f in merged["functions"]))
+
+    def test_selected_confidence_abstains_on_missing_evidence(self):
+        failed = rt.pick(load("sample.bin"), Path("stub"), [("failed", b"unavailable")])
+        for row in failed["functions"]:
+            self.assertEqual(row["selectedConfidence"], "none")
+            self.assertEqual(row["selectedReason"], "compile-error")
+            self.assertIsNone(row["selectedScore"])
+        for error, expected in (("compile-timeout", "compile-timeout"), ("compile-launch-error", "compile-launch-error"),
+                                ("recompiled bytecode unreadable: detail", "unreadable-bytecode")):
+            row = {"index": 0}
+            rt._annotate_selected([row], {"functions": [], "error": error})
+            self.assertEqual(row["selectedReason"], expected)
+            self.assertIsNone(row["selectedScore"])
+        rows = [{"index": i} for i in range(4)]
+        selected = [{"index": 2, "score": 0.9999, "evidence": "insufficient"},
+                    {"index": 0, "score": 1.0, "reason": "undeclared-local"},
+                    {"index": 1, "score": 0, "reason": "missing-in-candidate"}]
+        rt._annotate_selected(rows, {"functions": selected})
+        self.assertEqual([r["selectedReason"] for r in rows],
+                         ["undeclared-local", "missing-in-candidate", "insufficient-evidence", "missing-in-candidate"])
+        self.assertTrue(all(r["selectedConfidence"] == "none" for r in rows))
+
     def test_function_table_names_winner_and_confidence(self):
         res = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.swapped)])
         rows = {f["name"]: f for f in res["functions"]}
