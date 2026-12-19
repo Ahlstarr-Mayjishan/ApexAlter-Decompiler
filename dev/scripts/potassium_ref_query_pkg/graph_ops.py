@@ -124,15 +124,7 @@ class TypedGraph:
                         seen.add(sig)
                         self._add_edge(t, s, "remote_listen", api, line)
 
-        # Enrich remote_send edges with known literal commands when available
-        cmd_by_remote = {p["id"]: (p.get("commands") or []) for p in self.graph.get("protocol", [])}
-        for src_edges in self.out_edges.values():
-            for rec in src_edges:
-                if rec["kind"] == "remote_send":
-                    cmds = cmd_by_remote.get(rec["to"])
-                    if cmds:
-                        rec["label"] = f"{rec['label']}({', '.join(cmds[:2])})"
-
+        # Protocol commands aggregate multiple call sites and cannot label an individual edge.
         # 3. Add State Bus edges (Attributes & CollectionService Tags)
         sbus = self.graph.get("stateBus") or {}
         for bucket, prefix, kind_name in (("attributes", "attr:", "attribute"), ("tags", "tag:", "tag")):
@@ -210,6 +202,11 @@ class TypedGraph:
                 lines.append(f"    {id_map[e['from']]} {arrow}|{elbl}| {id_map[e['to']]}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _script_endpoint(edge: dict) -> str:
+        # Listener and reader edges point into the script that owns the source line.
+        return edge["to"] if edge["kind"] in {"remote_listen", "state_read", "state_listen"} else edge["from"]
+
     def format_compact_edges(self, edges: list[dict]) -> list[str]:
         """Ultra-low-token 1-line-per-edge notation for AI agents."""
         out = []
@@ -217,7 +214,11 @@ class TypedGraph:
             src = self.vnodes[e["from"]]["label"]
             dst = self.vnodes[e["to"]]["label"]
             ln = f":{e['line']}" if e.get("line") else ""
-            out.append(f"{src}{ln} --[{e['label']}]--> {dst}")
+            if self._script_endpoint(e) == e["to"]:
+                dst += ln
+            else:
+                src += ln
+            out.append(f"{src} --[{e['label']}]--> {dst}")
         return out
 
     def render_subgraph(
@@ -315,6 +316,8 @@ class TypedGraph:
                 "source": self.vnodes[src]["fullPath"],
                 "target": self.vnodes[dst]["fullPath"],
                 "steps": [],
+                "evidence": [],
+                "usedUndirectedFallback": False,
                 "mermaid": self.format_mermaid([src], []),
             }
 
@@ -354,10 +357,16 @@ class TypedGraph:
             }
 
         path_nodes = [src]
-        for e in found_path:
-            for end in (e["from"], e["to"]):
-                if end not in path_nodes:
-                    path_nodes.append(end)
+        evidence = []
+        for edge in found_path:
+            current = path_nodes[-1]
+            reverse = edge["to"] == current
+            nxt = edge["from"] if reverse else edge["to"]
+            evidence.append({
+                "walkFrom": current, "walkTo": nxt, "reversed": reverse, "kind": edge["kind"],
+                "scriptId": self._script_endpoint(edge), "line": edge.get("line"),
+            })
+            path_nodes.append(nxt)
 
         return {
             "found": True,
@@ -366,6 +375,8 @@ class TypedGraph:
             "source": self.vnodes[src]["fullPath"],
             "target": self.vnodes[dst]["fullPath"],
             "steps": self.format_compact_edges(found_path),
+            "evidence": evidence,
+            "usedUndirectedFallback": used_undirected and not undirected,
             "mermaid": self.format_mermaid(path_nodes, found_path),
         }
 
