@@ -661,6 +661,32 @@ class Ensemble(unittest.TestCase):
         self.assertEqual(res["functionWinners"], {"a": 1, "b": 1})
         self.assertNotIn("merged", res)
 
+    def test_duplicate_sources_reuse_only_completed_checks(self):
+        from unittest.mock import patch
+
+        candidates = [("first", self.inverted), ("second", self.inverted), ("third", self.swapped)]
+        with patch.object(rt, "compile_source", wraps=rt.compile_source) as compile_mock:
+            picked = rt.pick(load("sample.bin"), Path("stub"), candidates)
+            self.assertEqual(compile_mock.call_count, 2 * len(rt.OPT_LEVELS))
+        first, second, third = picked["candidates"]
+        self.assertEqual([first["candidate"], second["candidate"], third["candidate"]], ["first", "second", "third"])
+        self.assertEqual(first["functions"], second["functions"])
+        first["functions"][0]["score"] = -1
+        self.assertNotEqual(second["functions"][0]["score"], -1)
+
+    def test_failed_or_interrupted_check_does_not_poison_duplicate(self):
+        from unittest.mock import patch
+
+        binary = self.by_source[self.inverted]
+        exact = self.by_source[(FIX / "sample.luau").read_bytes()]
+        for prefix in ([], [(binary, None)]):
+            attempts = prefix + [(None, "compile-timeout"), (exact, None)]
+            with patch.object(rt, "compile_source", side_effect=attempts) as compile_mock:
+                picked = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.inverted)])
+                self.assertEqual(compile_mock.call_count, len(attempts))
+                self.assertEqual(picked["best"], "b")
+                self.assertEqual(picked["bestScore"], 1.0)
+
     def test_identical_candidates_keep_trust_order_without_wins(self):
         for first, second in (("a", "b"), ("b", "a")):
             res = rt.pick(load("sample.bin"), Path("stub"), [(first, self.inverted), (second, self.inverted)])

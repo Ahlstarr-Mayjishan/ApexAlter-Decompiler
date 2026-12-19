@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import copy
 import difflib
 import hashlib
 import json
@@ -1004,7 +1005,7 @@ def compile_source(compiler: Path, source: bytes, level: int, debug: int = 1) ->
     return out, None
 
 
-def check_source(orig: Chunk, compiler: Path, source: bytes) -> dict:
+def check_source(orig: Chunk, compiler: Path, source: bytes, *, _completed: dict[bytes, dict] | None = None) -> dict:
     """Compile ``source`` at each optimisation level and keep the closest match."""
     best: dict | None = None
     error = None
@@ -1029,6 +1030,10 @@ def check_source(orig: Chunk, compiler: Path, source: bytes) -> dict:
             for p in orig.protos
         ]
         return {"score": 0.0, "error": error, "functions": functions, "counts": bucket_counts(functions)}
+    # A later optimisation level may have failed after an earlier one scored.
+    # Let another candidate retry the full check in that case.
+    if _completed is not None and error is None:
+        _completed[source] = best
     return best
 
 
@@ -1045,8 +1050,14 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
     with better functions from the others (see ``merge_functions``).
     """
     results = []
+    # Scope reuse to one original chunk and compiler. Keep independent result
+    # records so candidate labels, trust order and downstream edits stay local.
+    completed = {} if len(candidates) > 1 else None
     for name, source in candidates:
-        res = check_source(orig, compiler, source)
+        if completed and source in completed:
+            res = copy.deepcopy(completed[source])
+        else:
+            res = check_source(orig, compiler, source, _completed=completed)
         res["candidate"] = name
         results.append(res)
     best = max(range(len(results)), key=lambda i: (results[i]["score"], -i)) if results else None
