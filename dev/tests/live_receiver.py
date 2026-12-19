@@ -397,6 +397,54 @@ class ReceiverStateTests(unittest.TestCase):
         built = self.tick(rx)
         self.assertEqual((built["generation"], built["placeId"], built["scripts"], built["reason"]), (1, 777, 2, "reset"))
 
+    def fail_conversions(self, count):
+        original = live.run_exe
+        attempts = []
+
+        def failing(exe, args, log, capture=None):
+            if args[0] == "--convert-native":
+                attempts.append(self.now)
+                if len(attempts) <= count:
+                    return False
+            return original(exe, args, log, capture)
+
+        live.run_exe = failing
+        return attempts
+
+    def test_transient_conversion_failure_retries_without_new_journal(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        attempts = self.fail_conversions(1)
+        agent.stream(1)
+        self.run_for(rx, 1.5)
+        self.assertEqual(self.status_file()["generation"], 1)
+        builds = self.run_for(rx, 8)
+        self.assertEqual([(b["generation"], b["scripts"]) for b in builds], [(2, 4)])
+        self.assertGreaterEqual(attempts[1] - attempts[0], 1)
+
+    def test_permanent_failure_waits_for_new_input_after_second_attempt(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        attempts = self.fail_conversions(2)
+        agent.stream(2)
+        agent.status("steady")
+        self.assertEqual(self.run_for(rx, 20), [])
+        self.assertEqual(len(attempts), 2)
+        self.add_evidence(agent, 1)
+        self.assertEqual(self.run_for(rx, 10), [])
+        self.assertEqual(len(attempts), 2)
+        agent.stream(1)
+        self.assertEqual([b["scripts"] for b in self.run_for(rx, 5)], [3])
+
+    def test_once_reports_conversion_failure_immediately(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver(once=True)
+        attempts = self.fail_conversions(1)
+        agent.stream(2)
+        self.assertIs(self.tick(rx), False)
+        self.assertEqual(len(attempts), 1)
+
     def test_failed_diff_does_not_reuse_previous_generation_diff(self):
         agent = FakeAgent(self.base)
         rx = self.receiver()

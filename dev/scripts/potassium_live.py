@@ -469,7 +469,7 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
         return ABORTED
     if not ok:
         shutil.rmtree(target, ignore_errors=True)
-        return None
+        return False  # distinguish conversion failure from empty or unchanged input
     snapshot = stage / "live-evidence.json"
     if snapshot.is_file():
         try:
@@ -589,6 +589,7 @@ class LiveReceiver:
         self.quiet, self.max_wait, self.log, self.once = quiet, max_wait, log, once
         self.build = build or build_generation
         self.build_cache = {}
+        self.retry_at = None
         self.overlay_interval = overlay_interval
         self.last_overlay = None
         self.overlays = 0
@@ -608,6 +609,7 @@ class LiveReceiver:
         self.resets += 1
         self.pending_reset = True
         self.build_cache.clear()
+        self.retry_at = None
         self.waiting, self.wait_start = True, now
         self.built = None
         self.dirty_since = None
@@ -651,8 +653,14 @@ class LiveReceiver:
         if pending and any(path.is_file() for path in pending):
             self.build_cache.pop("pending")
             self.built = self.seen = None
+        # New structural input gets its own attempt budget. Evidence alone must
+        # never revive an exhausted conversion or publish over the old workspace.
+        if self.seen is None or current[:2] != self.seen[:2]:
+            self.retry_at = None
         if current != self.seen:
             self.seen, self.last_change = current, now
+        if self.retry_at is not None and now < self.retry_at:
+            return None
         if self.wait_start is None:
             self.wait_start = now
         # Only manifest/remotes changes need a rebuild once a generation exists; evidence alone goes through the overlay.
@@ -686,6 +694,15 @@ class LiveReceiver:
                             **({"build_cache": self.build_cache, "follow_base": self.base} if self.build is build_generation else {}))
         if status == ABORTED:
             return None  # stay dirty; the next step sees the new session/size and starts the reset normally
+        if status is False and not self.once:
+            if self.retry_at is None:
+                self.retry_at = now + max(1.0, self.quiet)
+                self.log("conversion failed; retrying once")
+            else:
+                self.retry_at = float("inf")
+                self.log("conversion failed twice; waiting for changed input")
+            return None
+        self.retry_at = None
         self.built = current
         self.waiting = False
         if status:
