@@ -29,19 +29,27 @@ def _load_graph(ws: Path) -> tuple[Path, dict]:
     return ref_dir, json.loads(gpath.read_text(encoding="utf-8"))
 
 
-def _extract_table_snapshot(ref_dir: Path, readable_rel: str, header_lines: int) -> dict[str, dict[str, str]]:
+def _extract_table_snapshot(ref_dir: Path, readable_rel: str, header_lines: int):
+    """Return parsed entries and whether the scan hit a limit, or None without evidence."""
     if not readable_rel:
-        return {}
-    path = (ref_dir / readable_rel).resolve()
-    if not path.is_file() or not path.is_relative_to(ref_dir):
-        return {}
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[header_lines:]
+        return None
+    try:
+        path = (ref_dir / readable_rel).resolve()
+        if not path.is_relative_to(ref_dir / "readable") or not path.is_file():
+            return None
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[header_lines:]
+    except (OSError, ValueError, RuntimeError):
+        return None
+    partial = False
     entries: dict[str, dict[str, str]] = {}
     i = 0
     n = len(lines)
-    while i < n and len(entries) < 400:
+    while i < n:
         m = _TOP_KEY_RE.match(lines[i])
         if m:
+            if len(entries) >= 400:
+                partial = True
+                break
             key = m.group(1) or m.group(2)
             rhs = m.group(3).rstrip(";,")
             if rhs.startswith("{") and not rhs.endswith("}"):
@@ -56,7 +64,9 @@ def _extract_table_snapshot(ref_dir: Path, readable_rel: str, header_lines: int)
                             nested_prefix = None
                         else:
                             nm = _NESTED_KEY_RE.match(lines[j])
-                            if nm and len(fields) < 24:
+                            if nm and len(fields) >= 24:
+                                partial = True
+                            elif nm:
                                 nk = nm.group(1) or nm.group(2)
                                 fields[f"{nested_prefix}.{nk}"] = nm.group(3).strip().rstrip(";,")
                         j += 1
@@ -66,16 +76,19 @@ def _extract_table_snapshot(ref_dir: Path, readable_rel: str, header_lines: int)
                         nested_prefix = tm.group(1) or tm.group(2)
                     else:
                         sm = _SUB_KEY_RE.match(lines[j])
-                        if sm and len(fields) < 24:
+                        if sm and len(fields) >= 24:
+                            partial = True
+                        elif sm:
                             sk = sm.group(1) or sm.group(2)
                             fields[sk] = sm.group(3).strip().rstrip(";,")
                     j += 1
+                partial |= j >= min(n, i + 64)
                 entries[key] = fields
                 i = j
             else:
                 entries[key] = {"__value": rhs[:80]}
         i += 1
-    return entries
+    return (entries, partial) if entries else None
 
 
 def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
@@ -124,28 +137,62 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
             })
 
     # 4. Data / Balance Table diff (top gameplay pure-data tables present in both)
-    old_tables = {
-        t["logicalPath"]: t
-        for t in ((old_g.get("mechanics") or {}).get("dataTables") or [])
-        if not t.get("isLibrary")
-    }
-    new_tables = {
-        t["logicalPath"]: t
-        for t in ((new_g.get("mechanics") or {}).get("dataTables") or [])
-        if not t.get("isLibrary")
-    }
+    hashed = all((ref / "hashes.json").is_file() for ref in (old_ref, new_ref))
+
+    def script_rows(ref, graph):
+        if hashed:
+            return json.loads((ref / "hashes.json").read_text(encoding="utf-8"))["scripts"]
+        scripts = graph.get("scripts", {})
+        return [n for n in graph["nodes"] if n["id"] in scripts or n.get("readableFile")]
+
+    old_rows, new_rows = script_rows(old_ref, old_g), script_rows(new_ref, new_g)
+
+    def tables(graph, rows):
+        # IDs join records only within a single export.
+        hashes = {r["id"]: r.get("sha256") for r in rows if "id" in r}
+        groups = defaultdict(list)
+        for t in (graph.get("mechanics") or {}).get("dataTables") or []:
+            if not t.get("isLibrary"):
+                groups[t["logicalPath"]].append((t.get("readableFile"), hashes.get(t.get("id"))))
+        return groups
+
+    old_tables, new_tables = tables(old_g, old_rows), tables(new_g, new_rows)
     old_hdr = int(old_g.get("headerLines", 10))
     new_hdr = int(new_g.get("headerLines", 10))
     table_diffs = []
-    for tpath in sorted(set(old_tables) & set(new_tables))[:30]:
-        osnap = _extract_table_snapshot(old_ref, old_tables[tpath].get("readableFile", ""), old_hdr)
-        nsnap = _extract_table_snapshot(new_ref, new_tables[tpath].get("readableFile", ""), new_hdr)
-        added_keys = sorted(set(nsnap) - set(osnap))
-        removed_keys = sorted(set(osnap) - set(nsnap))
+    common = sorted(old_tables.keys() & new_tables.keys())
+    ambiguous, unavailable, partial = [], [], []
+    identical = scanned = deferred = 0
+    for tpath in common:
+        if len(old_tables[tpath]) != 1 or len(new_tables[tpath]) != 1:
+            ambiguous.append(tpath)
+            continue
+        old_file, old_hash = old_tables[tpath][0]
+        new_file, new_hash = new_tables[tpath][0]
+        if old_hash and old_hash == new_hash:
+            identical += 1
+            continue
+        if scanned >= 30:
+            deferred += 1
+            continue
+        scanned += 1
+        old_result = _extract_table_snapshot(old_ref, old_file, old_hdr)
+        new_result = _extract_table_snapshot(new_ref, new_file, new_hdr)
+        if old_result is None or new_result is None:
+            unavailable.append(tpath)
+            continue
+        osnap, old_partial = old_result
+        nsnap, new_partial = new_result
+        if old_partial or new_partial:
+            partial.append(tpath)
+        added_keys = [] if old_partial else sorted(set(nsnap) - set(osnap))
+        removed_keys = [] if new_partial else sorted(set(osnap) - set(nsnap))
         field_changes = []
         for k in sorted(set(osnap) & set(nsnap)):
             of, nf = osnap[k], nsnap[k]
             for fk in sorted(set(of) | set(nf)):
+                if (old_partial and fk not in of) or (new_partial and fk not in nf):
+                    continue
                 if of.get(fk) != nf.get(fk):
                     field_changes.append({
                         "entry": k,
@@ -166,14 +213,7 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
             })
 
     # Script IDs are local to an export. Compare both sides using the same evidence.
-    hashed = all((ref / "hashes.json").is_file() for ref in (old_ref, new_ref))
-
-    def script_groups(ref, graph):
-        if hashed:
-            rows = json.loads((ref / "hashes.json").read_text(encoding="utf-8"))["scripts"]
-        else:
-            scripts = graph.get("scripts", {})
-            rows = (n for n in graph["nodes"] if n["id"] in scripts or n.get("readableFile"))
+    def script_groups(rows):
         groups = defaultdict(Counter)
         for row in rows:
             segments = row.get("pathSegments") or row["logicalPath"].split("/")
@@ -181,8 +221,8 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
             groups[key][row["sha256"] if hashed else None] += 1
         return groups
 
-    old_h = script_groups(old_ref, old_g)
-    new_h = script_groups(new_ref, new_g)
+    old_h = script_groups(old_rows)
+    new_h = script_groups(new_rows)
     scripts_added, scripts_removed, scripts_modified = [], [], []
     for key in sorted(old_h.keys() | new_h.keys()):
         path = "/".join(key[0])
@@ -230,6 +270,11 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
             "removed": classes_removed[:30],
             "methodChanges": class_method_changes[:30],
         },
+        "tableCoverage": {
+            "common": len(common), "identical": identical, "scanned": scanned, "deferred": deferred,
+            "ambiguousCount": len(ambiguous), "ambiguous": ambiguous[:30],
+            "unavailable": unavailable, "partial": partial,
+        },
         "dataTableDiffs": table_diffs[:25],
         "scripts": {
             "comparison": "hashes" if hashed else "paths-only",
@@ -255,6 +300,11 @@ def format_diff_markdown(diff: dict) -> str:
         f"- **OOP Classes**: +{s['classesAdded']} / -{s['classesRemoved']} · **Data Tables Changed**: {s['dataTablesChanged']}",
         "",
     ]
+    if c := diff.get("tableCoverage"):
+        lines.append(f"Table paths: {c['common']} shared, {c['identical']} identical by hash, "
+                     f"{c['ambiguousCount']} ambiguous, {c['deferred']} deferred. "
+                     f"Of {c['scanned']} attempted, {len(c['unavailable'])} unavailable and {len(c['partial'])} partial.")
+        lines.append("")
     if diff["dataTableDiffs"]:
         lines.append("## Balance / Data Table Changes")
         for td in diff["dataTableDiffs"]:

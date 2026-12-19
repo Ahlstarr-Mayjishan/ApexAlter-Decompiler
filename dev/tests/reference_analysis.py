@@ -1126,6 +1126,50 @@ return {}
         ])
         self.assertEqual(disambig, ["LootObject", "Combat/Ping", "Map/Ping"])
 
+    def test_table_diff_missing_duplicate_and_partial_sources(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces, format_diff_markdown
+        for side in ("old", "new"):
+            root = self.base / side / "_ref"
+            (root / "readable").mkdir(parents=True)
+            tables = []
+            for key in ("Missing", "Partial", "Exact", "Duplicate", "Duplicate"):
+                rel = f"readable/{key}.luau"
+                tables.append(dict(logicalPath=key, readableFile=rel))
+                if key == "Missing" and side == "new":
+                    continue
+                body = "return {\n    A = 1,\n}\n"
+                if key in ("Partial", "Exact"):
+                    keys = list(range(401 if key == "Partial" else 400))
+                    if side == "new":
+                        keys.reverse()
+                    body = "return {\n" + "".join(f"    K{i} = {i},\n" for i in keys) + "}\n"
+                (root / rel).write_text(body, encoding="utf-8")
+            graph = dict(headerLines=0, nodes=[], mechanics=dict(dataTables=tables))
+            (root / "graph.json").write_bytes(ref.json_bytes(graph))
+        diff = semantic_diff_workspaces(self.base / "old", self.base / "new")
+        self.assertEqual(diff["dataTableDiffs"], [])
+        coverage = diff["tableCoverage"]
+        self.assertEqual(coverage["unavailable"], ["Missing"])
+        self.assertEqual(coverage["ambiguous"], ["Duplicate"])
+        self.assertEqual(coverage["partial"], ["Partial"])
+        self.assertIn("unavailable", format_diff_markdown(diff))
+
+    def test_table_diff_prioritizes_changed_modules(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        for side, damage in (("old", 1), ("new", 2)):
+            ws = Fixture(self.base / side)
+            for i in range(32):
+                value = damage if i == 31 else 1
+                ws.add(f"t{i}", f"ItemData{i:02d}", "specials",
+                       "return {\n" + "".join(f"    {k} = {{\n        Damage = {value},\n    }},\n"
+                                               for k in ("Sword", "Bow", "Rod")) + "}\n")
+            ws.write().graph()
+        diff = GameRefIndex(ws.root).get_update_diff(str(self.base / "old"))
+        self.assertEqual(diff["summary"]["dataTablesChanged"], 1)
+        self.assertTrue(diff["dataTableDiffs"][0]["module"].endswith("ItemData31"))
+        self.assertEqual(diff["tableCoverage"]["identical"], 31)
+        self.assertEqual(diff["tableCoverage"]["deferred"], 0)
+
     def test_script_churn_graph_fallback(self):
         from potassium_ref_query_pkg.index import GameRefIndex
         old = self.fixture
