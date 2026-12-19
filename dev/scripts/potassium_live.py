@@ -479,7 +479,8 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     previous = out / f"gen-{number - 1:06d}"
     pending_diff = target / ".live-diff.pending"
     has_diff = False
-    if not suppress_diff and previous.is_dir():
+    compare = not suppress_diff and previous.is_dir()
+    if compare:
         # Keep the published diff intact until the slow subprocess has finished.
         has_diff = run_exe(exe, ["--diff", previous, target, "--md"], log, capture=pending_diff)
     # agentRoot lets the MCP server find the agent's probe/ mailbox (see dev/LIVE-MODE.md "Live probes").
@@ -512,6 +513,10 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
         write_atomic(out / "live-diff.md", f"New server session (reset); diff against the previous session suppressed. placeId: {where}.\n")
     elif has_diff:
         pending_diff.replace(out / "live-diff.md")
+    elif compare or (out / "live-diff.md").exists():
+        # MCP reads this path independently of the generation directory.
+        cause = "comparison failed" if compare else "previous generation missing"
+        write_atomic(out / "live-diff.md", f"Diff unavailable for {name} ({cause}).\n")
     write_atomic(out / "live-status.json", dumps(status) + "\n")
     if place_id is not None and isinstance(staged, list):
         # Evidence survives agent resets for the same place; analyzer matches it by path.

@@ -397,6 +397,30 @@ class ReceiverStateTests(unittest.TestCase):
         built = self.tick(rx)
         self.assertEqual((built["generation"], built["placeId"], built["scripts"], built["reason"]), (1, 777, 2, "reset"))
 
+    def test_failed_diff_does_not_reuse_previous_generation_diff(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        agent.stream(1)
+        self.assertEqual(self.run_for(rx, 3)[0]["generation"], 2)
+        diff = self.out / "live-diff.md"
+        self.assertEqual(diff.read_bytes().strip(), b"REAL DIFF")
+        original = live.run_exe
+
+        def fail_diff(exe, args, log, capture=None):
+            if args[0] == "--diff":
+                return False
+            return original(exe, args, log, capture)
+
+        live.run_exe = fail_diff
+        agent.stream(1)
+        self.assertEqual(self.run_for(rx, 3)[0]["generation"], 3)
+        self.assertIn("Diff unavailable for gen-000003", diff.read_text(encoding="utf-8"))
+        live.run_exe = original
+        agent.stream(1)
+        self.assertEqual(self.run_for(rx, 3)[0]["generation"], 4)
+        self.assertEqual(diff.read_bytes().strip(), b"REAL DIFF")
+
     def test_follow_switch_and_rejections(self):
         agent = FakeAgent(self.base, place=1)
         agent.stream(2)
