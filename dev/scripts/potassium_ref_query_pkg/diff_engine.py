@@ -9,6 +9,7 @@ Compares two converted Roblox Rojo workspaces semantically instead of raw file h
 - Script additions, removals, and modified PageRank hubs.
 """
 from __future__ import annotations
+from collections import Counter, defaultdict
 import json
 from pathlib import Path
 import re
@@ -164,19 +165,35 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
                 "fieldChanges": field_changes,
             })
 
-    # 5. Script churn via hashes.json (fallback to logicalPath set diff)
-    old_h = {
-        "/".join(s["pathSegments"]): s.get("sha256")
-        for s in (json.loads((old_ref / "hashes.json").read_text(encoding="utf-8")).get("scripts") or [])
-    } if (old_ref / "hashes.json").is_file() else {}
-    new_h = {
-        "/".join(s["pathSegments"]): s.get("sha256")
-        for s in (json.loads((new_ref / "hashes.json").read_text(encoding="utf-8")).get("scripts") or [])
-    } if (new_ref / "hashes.json").is_file() else {}
+    # Script IDs are local to an export. Compare both sides using the same evidence.
+    hashed = all((ref / "hashes.json").is_file() for ref in (old_ref, new_ref))
 
-    scripts_added = sorted(set(new_h) - set(old_h))
-    scripts_removed = sorted(set(old_h) - set(new_h))
-    scripts_modified = sorted(p for p in (set(old_h) & set(new_h)) if old_h[p] != new_h[p])
+    def script_groups(ref, graph):
+        if hashed:
+            rows = json.loads((ref / "hashes.json").read_text(encoding="utf-8"))["scripts"]
+        else:
+            scripts = graph.get("scripts", {})
+            rows = (n for n in graph["nodes"] if n["id"] in scripts or n.get("readableFile"))
+        groups = defaultdict(Counter)
+        for row in rows:
+            segments = row.get("pathSegments") or row["logicalPath"].split("/")
+            key = (tuple(segments), tuple(row.get("classPath") or [row.get("className", "")]))
+            groups[key][row["sha256"] if hashed else None] += 1
+        return groups
+
+    old_h = script_groups(old_ref, old_g)
+    new_h = script_groups(new_ref, new_g)
+    scripts_added, scripts_removed, scripts_modified = [], [], []
+    for key in sorted(old_h.keys() | new_h.keys()):
+        path = "/".join(key[0])
+        before, after = old_h[key], new_h[key]
+        # Match unchanged siblings first, then pair remaining copies as modifications.
+        lost = sum((before - after).values())
+        gained = sum((after - before).values())
+        paired = min(lost, gained)
+        scripts_modified.extend([path] * paired)
+        scripts_removed.extend([path] * (lost - paired))
+        scripts_added.extend([path] * (gained - paired))
 
     return {
         "oldWorkspace": str(Path(old_ws)),
@@ -185,6 +202,7 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
             "scriptsAdded": len(scripts_added),
             "scriptsRemoved": len(scripts_removed),
             "scriptsModified": len(scripts_modified),
+            "scriptHashesCompared": hashed,
             "remotesAdded": len(remotes_added),
             "remotesRemoved": len(remotes_removed),
             "remoteCommandDiffs": len(remote_cmd_changes),
@@ -214,6 +232,7 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
         },
         "dataTableDiffs": table_diffs[:25],
         "scripts": {
+            "comparison": "hashes" if hashed else "paths-only",
             "added": scripts_added[:40],
             "removed": scripts_removed[:40],
             "modified": scripts_modified[:50],
@@ -223,12 +242,14 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
 
 def format_diff_markdown(diff: dict) -> str:
     s = diff["summary"]
+    modified = ("modifications unknown (missing hashes.json)" if diff["scripts"].get("comparison") == "paths-only"
+                else f"~{s['scriptsModified']} modified")
     lines = [
         "# Semantic Game Update Diff",
         "",
         f"- **Old**: `{diff['oldWorkspace']}`",
         f"- **New**: `{diff['newWorkspace']}`",
-        f"- **Scripts**: +{s['scriptsAdded']} added / -{s['scriptsRemoved']} removed / ~{s['scriptsModified']} modified",
+        f"- **Scripts**: +{s['scriptsAdded']} added / -{s['scriptsRemoved']} removed / {modified}",
         f"- **Remotes**: +{s['remotesAdded']} / -{s['remotesRemoved']} ({s['remoteCommandDiffs']} command contract changes)",
         f"- **State Bus**: Attributes +{s['attributesAdded']}/-{s['attributesRemoved']} · Tags +{s['tagsAdded']}/-{s['tagsRemoved']}",
         f"- **OOP Classes**: +{s['classesAdded']} / -{s['classesRemoved']} · **Data Tables Changed**: {s['dataTablesChanged']}",
