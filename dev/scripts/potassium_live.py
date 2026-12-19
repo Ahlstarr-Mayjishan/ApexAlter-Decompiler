@@ -431,8 +431,9 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
             followed = resolve_follow(follow_base)
             if followed is not None and followed != live:
                 return True
-        meta = read_json(live / "manifest.json")
-        now_session = meta.get("session") if isinstance(meta.get("session"), str) else read_json(live / "live-status.json").get("session")
+        now_session, now_place, _ = agent_identity(live)
+        if follow_base is not None and now_place is not None and now_place != place_id:
+            return True
         if expected_session is not None and now_session != expected_session:
             return True
         if expected_size is None or expected_size < 0:
@@ -581,6 +582,23 @@ def resolve_follow(base):
     return candidate if candidate.is_dir() else None
 
 
+def agent_identity(live):
+    meta = read_json(live / "manifest.json")
+    status = read_json(live / "live-status.json")
+    session = meta.get("session") if isinstance(meta.get("session"), str) else None
+    if session is None and isinstance(status.get("session"), str):
+        session = status["session"]
+    same = status.get("session") == session
+    place = meta.get("placeId")
+    if place is None and same:
+        place = status.get("placeId")
+    # A status left by the previous session cannot establish place or readiness.
+    phase = None
+    if session is not None:
+        phase = status["phase"] if same and isinstance(status.get("phase"), str) else "initial"
+    return session, place, phase
+
+
 class LiveReceiver:
     """Polling state machine. `step(now)` does the bookkeeping and at most one build; tests drive it with a fake clock."""
 
@@ -615,35 +633,24 @@ class LiveReceiver:
         self.dirty_since = None
         self.log(f"agent reset: {text}, waiting for initial scan")
 
-    def _identity(self):
-        meta = read_json(self.live / "manifest.json")
-        status = read_json(self.live / "live-status.json")
-        session = meta.get("session") if isinstance(meta.get("session"), str) else None
-        if session is None and isinstance(status.get("session"), str):
-            session = status["session"]
-        place = meta.get("placeId", status.get("placeId"))
-        phase = None
-        if session is not None:
-            # A status left by the previous session is not proof the new scan finished.
-            same = status.get("session") == session and isinstance(status.get("phase"), str)
-            phase = status["phase"] if same else "initial"
-        return session, place, phase
-
     def step(self, now):
         followed = resolve_follow(self.base)
         if followed is not None and followed != self.live:
             self.live = followed
+            self.place_id = None
             self.session, self.prev_size, self.seen = None, None, None
             self._begin_reset(now, f"following {followed.name}")
         current = signature(self.live)
-        session, place, phase = self._identity()
-        if place is not None:
-            self.place_id = place
+        session, place, phase = agent_identity(self.live)
         size = current[0][0] if current[0] else -1
         shrank = self.prev_size is not None and size >= 0 and size < self.prev_size
         changed_session = session is not None and self.session is not None and session != self.session
         if changed_session or shrank:
             self._begin_reset(now, f"new session {str(session)[:8]}" if changed_session else "manifest shrank")
+        elif place is not None and place != self.place_id and self.seen is not None:
+            self._begin_reset(now, "place changed")
+        if place is not None or changed_session or shrank:
+            self.place_id = place
         if session is not None:
             self.session = session
         self.prev_size = size

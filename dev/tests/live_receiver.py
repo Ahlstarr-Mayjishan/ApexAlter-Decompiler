@@ -596,6 +596,39 @@ class ReceiverStateTests(unittest.TestCase):
         merged = self.overlay_file()["argShapes"][0]
         self.assertEqual((merged["count"], merged["types"]), (7, ["number|string"]))  # 4 carried + 1 + 2, each once
 
+    def test_follow_without_place_never_inherits_previous_evidence(self):
+        agent = FakeAgent(self.base, place=5)
+        rx = self.receiver()
+        self.add_evidence(agent, 4)
+        self.first_build(agent, rx)
+        other = FakeAgent(self.base.parent / "game-next", place=None, session="cccccccc-3333")
+        other.stream(2)
+        other.status("steady")
+        other.follow(self.base, "AHL Live/game-next")
+        built = self.tick(rx)
+        self.assertNotIn("placeId", built)
+        self.assertEqual(built["liveEvidence"], 0)
+        other.place = 6
+        other.status("steady")
+        self.assertEqual([r["placeId"] for r in self.run_for(rx, 3)], [6])
+
+    def test_stale_status_cannot_supply_new_session_place(self):
+        agent = FakeAgent(self.base, place=5)
+        agent.status("steady")
+        agent.place = None
+        agent.start("cccccccc-3333")
+        self.assertEqual(live.agent_identity(self.base), (agent.session, None, "initial"))
+
+    def test_place_change_alone_invalidates_generation(self):
+        agent = FakeAgent(self.base, place=5)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        agent.place = 6
+        agent.status("steady")
+        (self.base / "manifest.json").write_text(json.dumps({"session": agent.session, "placeId": 6}), encoding="utf-8")
+        builds = self.run_for(rx, 3)
+        self.assertEqual([(b["placeId"], b["reason"]) for b in builds], [(6, "reset")])
+
     def test_place_change_drops_foreign_evidence(self):
         agent = FakeAgent(self.base, place=5)
         rx = self.receiver()
