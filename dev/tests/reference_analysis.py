@@ -927,9 +927,24 @@ return {}
         self.fixture.add("variant", "ItemData", "world", src.replace("10", "11"))
         graph = self.fixture.write().graph()
         self.assertCountEqual([s["id"] for s in graph["dataSchemas"]], ["template", "variant"])
+        nodes = {n["id"]: n for n in graph["nodes"]}
+        shared = nodes["template"]["readableFile"]
+        self.assertEqual(nodes["copy1"]["readableFile"], shared)
+        self.assertEqual(nodes["copy2"]["readableFile"], shared)
+        self.assertNotEqual(nodes["variant"]["readableFile"], shared)
+        ref_dir = self.fixture.root / "_ref"
+        self.assertEqual(len(list((ref_dir / "readable").rglob("ItemData*.luau"))), 2)
+        self.assertIn("clones: 2", (ref_dir / shared).read_text(encoding="utf-8").splitlines()[0])
+        index = "".join(path.read_text(encoding="utf-8") for path in (ref_dir / "index").glob("*.md"))
+        self.assertIn("src/copy2/init.luau", index)
+        self.assertIn("Source dùng chung", index)
         for fast in (True, False):
             idx = GameRefIndex(self.fixture.root, fast=fast)
             try:
+                copy = idx.read_script_lines("copy2", 2, 3)
+                self.assertEqual(copy["logicalPath"], nodes["copy2"]["logicalPath"])
+                self.assertEqual(copy["content"], idx.read_script_lines("template", 2, 3)["content"])
+                self.assertIn("Damage = 10", copy["content"])
                 schema = idx.inspect_data_table("template")["unionSchema"]
                 self.assertTrue(schema)
                 self.assertEqual(idx.inspect_data_table("copy2")["unionSchema"], schema)

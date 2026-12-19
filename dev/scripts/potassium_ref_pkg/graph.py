@@ -374,6 +374,11 @@ def build_graph(export, watch, previous, spy_events=None):
     export.module_oop_remote_wrappers = {}
     export.service_rpc_map = extract_service_rpc_map(export)
     export.remote_by_unique_name = build_unique_remote_name_map(export)
+    clone_to_canonical, clone_counts = _classify_runtime_clones(export)
+    clone_set = set(clone_to_canonical)
+    # Share only the source file. Relative requires and context still resolve per instance.
+    for copy_id, template_id in clone_to_canonical.items():
+        export.nodes[copy_id].readable = export.nodes[template_id].readable
     for node in export.scripts:
         if node.cls == "ModuleScript" and not node.missing:
             exported = _extract_module_static_exports(export, node, parse_cache)
@@ -418,8 +423,6 @@ def build_graph(export, watch, previous, spy_events=None):
         if mech["dataTable"] is not None:
             mech_tables.append({"id": node.id, "logicalPath": node.logical, "readableFile": node.readable, "isLibrary": _is_library_node(node), **mech["dataTable"]})
     parse_cache.clear()
-    clone_to_canonical, clone_counts = _classify_runtime_clones(export)
-    clone_set = set(clone_to_canonical)
     edges = []
     unresolved = []
     for ident, analysis in scripts.items():
