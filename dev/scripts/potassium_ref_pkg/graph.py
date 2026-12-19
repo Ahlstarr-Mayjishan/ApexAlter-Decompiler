@@ -166,6 +166,13 @@ def _is_runtime_clone_path(segments):
     return False
 
 
+_STARTER_PREFIX = {
+    "PlayerGui": ("StarterGui",),
+    "PlayerScripts": ("StarterPlayer", "StarterPlayerScripts"),
+    "Backpack": ("StarterPack",),
+}
+
+
 def _classify_runtime_clones(export):
     """Map runtime-cloned scripts (PlayerGui/Workspace/Backpack/PlayerScripts) to their canonical template node."""
     by_sig = collections.defaultdict(list)
@@ -187,8 +194,16 @@ def _classify_runtime_clones(export):
             key=lambda n: (n.logical, n.id),
         )
         if templates and runtime_copies:
-            canonical = templates[0]
+            # Identical modules can exist in storage and several starter folders.
+            # Index once per signature and retain the sorted tie-break for duplicate paths.
+            by_path = {}
+            for template in templates:
+                by_path.setdefault(tuple(template.segments), template)
             for copy in runtime_copies:
+                canonical = templates[0]
+                if copy.segments[0] == "Players":
+                    path = _STARTER_PREFIX[copy.segments[2]] + tuple(copy.segments[3:])
+                    canonical = by_path.get(path, canonical)
                 if copy.id != canonical.id:
                     clone_to_canonical[copy.id] = canonical.id
                     clone_counts[canonical.id] += 1
@@ -374,6 +389,11 @@ def build_graph(export, watch, previous, spy_events=None):
     export.module_oop_remote_wrappers = {}
     export.service_rpc_map = extract_service_rpc_map(export)
     export.remote_by_unique_name = build_unique_remote_name_map(export)
+    clone_to_canonical, clone_counts = _classify_runtime_clones(export)
+    clone_set = set(clone_to_canonical)
+    # Share only the source file. Relative requires and context still resolve per instance.
+    for copy_id, template_id in clone_to_canonical.items():
+        export.nodes[copy_id].readable = export.nodes[template_id].readable
     for node in export.scripts:
         if node.cls == "ModuleScript" and not node.missing:
             exported = _extract_module_static_exports(export, node, parse_cache)
@@ -418,8 +438,6 @@ def build_graph(export, watch, previous, spy_events=None):
         if mech["dataTable"] is not None:
             mech_tables.append({"id": node.id, "logicalPath": node.logical, "readableFile": node.readable, "isLibrary": _is_library_node(node), **mech["dataTable"]})
     parse_cache.clear()
-    clone_to_canonical, clone_counts = _classify_runtime_clones(export)
-    clone_set = set(clone_to_canonical)
     edges = []
     unresolved = []
     for ident, analysis in scripts.items():
@@ -1031,6 +1049,8 @@ def build_graph(export, watch, previous, spy_events=None):
             nrec["inferred"] = True
         if node.id in clone_to_canonical:
             nrec["runtimeCloneOf"] = clone_to_canonical[node.id]
+        elif node.id in clone_counts:
+            nrec["runtimeClones"] = clone_counts[node.id]
         nodes.append(nrec)
     hubs = compute_pagerank(export, scripts, clone_to_canonical)
     # Forward exports across single-hop barrel re-exports (`return require(target)`).
@@ -1052,6 +1072,8 @@ def build_graph(export, watch, previous, spy_events=None):
     ui_map = build_ui_map(export, scripts, flows, sem_bundle["stateBus"], clone_to_canonical)
     action_map = build_actions(export, scripts, protocol, all_module_calls, clone_set, _is_library_node)
     mech_loops.sort(key=lambda x: (x["api"], export.nodes[x["script"]].logical, x["line"]))
+    # Filter before ranking so copies cannot crowd distinct schemas out of the 24-table budget.
+    mech_tables = [table for table in mech_tables if table["id"] not in clone_set]
     mech_tables.sort(key=lambda x: (x["isLibrary"], -x["entries"], x["logicalPath"], x["id"]))
     data_schemas = build_data_schemas(export, mech_tables)
     pitfalls_list = []

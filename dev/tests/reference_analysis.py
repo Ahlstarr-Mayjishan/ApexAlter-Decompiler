@@ -915,6 +915,72 @@ return {}
         self.assertEqual(graph["stats"]["remoteBreakdown"]["exact"], 1)
         self.assertEqual(graph["stats"]["remoteBreakdown"]["inferred"], 2)
 
+    def test_clone_prefers_matching_starter_path_over_identical_templates(self):
+        self.fixture.nodes.extend([
+            dict(id="sg", name="StarterGui", className="StarterGui", parentId=None),
+            dict(id="players", name="Players", className="Players", parentId=None),
+            dict(id="user", name="TestUserA", className="Player", parentId="players"),
+            dict(id="gui", name="PlayerGui", className="PlayerGui", parentId="user"),
+            dict(id="alpha", name="Alpha", className="Folder", parentId="sg"),
+            dict(id="beta", name="Beta", className="Folder", parentId="sg"),
+            dict(id="mounted", name="Beta", className="Folder", parentId="gui"),
+            dict(id="starter", name="StarterPlayer", className="StarterPlayer", parentId=None),
+            dict(id="scripts", name="StarterPlayerScripts", className="StarterPlayerScripts", parentId="starter"),
+            dict(id="running", name="PlayerScripts", className="PlayerScripts", parentId="user"),
+            dict(id="pack", name="StarterPack", className="StarterPack", parentId=None),
+            dict(id="bag", name="Backpack", className="Backpack", parentId="user"),
+        ])
+        for sid, parent in (("storage", "specials"), ("first", "alpha"), ("expected", "beta"), ("copy", "mounted"),
+                            ("client", "scripts"), ("client_copy", "running"), ("tool", "pack"), ("tool_copy", "bag")):
+            self.fixture.add(sid, "Widget", parent, "return 42\n")
+        self.fixture.add("variant", "Widget", "mounted", "return 43\n")
+        graph = self.fixture.write().graph()
+        mapping = graph["dedup"]["canonicalMap"]
+        self.assertEqual(mapping["copy"], "expected")
+        self.assertEqual(mapping["client_copy"], "client")
+        self.assertEqual(mapping["tool_copy"], "tool")
+        self.assertNotIn("variant", mapping)
+
+    def test_clone_schema_preserves_query_by_copy(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        src = "return {\n" + "".join(
+            f"    {key} = {{\n        Damage = 10,\n    }},\n" for key in ("Sword", "Shield", "Bow")
+        ) + "}\n"
+        self.fixture.add("template", "ItemData", "specials", src)
+        self.fixture.add("copy1", "ItemData", "world", src)
+        self.fixture.add("copy2", "ItemData", "world", src)
+        self.fixture.add("variant", "ItemData", "world", src.replace("10", "11"))
+        graph = self.fixture.write().graph()
+        self.assertCountEqual([s["id"] for s in graph["dataSchemas"]], ["template", "variant"])
+        nodes = {n["id"]: n for n in graph["nodes"]}
+        shared = nodes["template"]["readableFile"]
+        self.assertEqual(nodes["copy1"]["readableFile"], shared)
+        self.assertEqual(nodes["copy2"]["readableFile"], shared)
+        self.assertNotEqual(nodes["variant"]["readableFile"], shared)
+        ref_dir = self.fixture.root / "_ref"
+        self.assertEqual(len(list((ref_dir / "readable").rglob("ItemData*.luau"))), 2)
+        self.assertIn("clones: 2", (ref_dir / shared).read_text(encoding="utf-8").splitlines()[0])
+        index = "".join(path.read_text(encoding="utf-8") for path in (ref_dir / "index").glob("*.md"))
+        self.assertIn("src/copy2/init.luau", index)
+        self.assertIn("Source dùng chung", index)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                copy = idx.read_script_lines("copy2", 2, 3)
+                self.assertEqual(copy["logicalPath"], nodes["copy2"]["logicalPath"])
+                self.assertEqual(copy["content"], idx.read_script_lines("template", 2, 3)["content"])
+                self.assertIn("Damage = 10", copy["content"])
+                schema = idx.inspect_data_table("template")["unionSchema"]
+                self.assertTrue(schema)
+                self.assertEqual(idx.inspect_data_table("copy2")["unionSchema"], schema)
+                self.assertEqual(idx.get_script_dossier("template")["runtimeClones"], 2)
+                self.assertEqual(idx.get_script_dossier("copy1")["runtimeCloneOf"], "template")
+                self.assertNotIn("runtimeClones", idx.get_script_dossier("variant"))
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
     def test_library_package_filtering_and_runtime_clone_deduplication(self):
         self.fixture.nodes.extend([
             dict(id="pkgs", name="Packages", className="Folder", parentId="root"),
@@ -1125,6 +1191,45 @@ return {}
             "ReplicatedStorage/Events/Map/Ping",
         ])
         self.assertEqual(disambig, ["LootObject", "Combat/Ping", "Map/Ping"])
+
+    def test_trace_proof_require_diamond(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        graph = TypedGraph({
+            "nodes": [dict(id=sid, className="ModuleScript", logicalPath=sid) for sid in ("a", "b", "base")],
+            "edges": [dict(kind="require", source="a", target="base", line=17),
+                      dict(kind="require", source="b", target="base")],
+        })
+        result = graph.find_shortest_path("a", "b", undirected=True)
+        self.assertFalse(result["usedUndirectedFallback"])
+        self.assertEqual([(step["scriptId"], step["line"], step["reversed"]) for step in result["evidence"]],
+                         [("a", 17, False), ("b", None, True)])
+        self.assertFalse(graph.find_shortest_path("a", "b", max_hops=1)["found"])
+
+    def test_trace_proof_source_lines_and_reverse_walk(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        graph = TypedGraph({
+            "nodes": [dict(id=sid, className=cls, logicalPath=path) for sid, cls, path in (
+                ("writer", "Script", "Writer"), ("reader", "ModuleScript", "Reader"),
+                ("listener", "LocalScript", "Listener"), ("event", "RemoteEvent", "Event"))],
+            "edges": [dict(kind="remote", source="reader", target="event", mode="send", api="Send", line=22),
+                      dict(kind="remote", source="listener", target="event", mode="listen", api="Listen", line=34)],
+            "protocol": [dict(id="event", commands=["OtherSite"])],
+            "stateBus": {"attributes": [dict(key="Ready", writers=[dict(script="writer", line=7)],
+                                              readers=[dict(script="reader", line=14)])]},
+        })
+        forward = graph.find_shortest_path("writer", "listener")
+        self.assertIn("Attribute: Ready --[read]--> Reader:14", forward["steps"][1])
+        self.assertIn("Event --[Listen]--> Listener:34", forward["steps"][3])
+        self.assertNotIn("OtherSite", forward["mermaid"])
+        self.assertEqual([(e["scriptId"], e["line"]) for e in forward["evidence"]],
+                         [("writer", 7), ("reader", 14), ("reader", 22), ("listener", 34)])
+        self.assertFalse(any(e["reversed"] for e in forward["evidence"]))
+        reverse = graph.find_shortest_path("listener", "writer")
+        self.assertTrue(reverse["usedUndirectedFallback"])
+        self.assertTrue(all(e["reversed"] for e in reverse["evidence"]))
+        self.assertEqual([e["walkTo"] for e in reverse["evidence"]], ["event", "reader", "attr:Ready", "writer"])
+        self.assertEqual(graph.find_shortest_path("reader", "reader")["evidence"], [])
+        self.assertEqual(graph.find_shortest_path("writer", "listener"), forward)
 
     def test_wave7_ui_map_and_semantic_update_diff(self):
         # Build v1 workspace with StarterGui/ShopGui + ItemDatabase (Katana Damage=55)
