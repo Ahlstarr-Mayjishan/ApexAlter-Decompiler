@@ -1523,8 +1523,7 @@ def _read_manifest(root: Path) -> list[dict]:
     path = root / "manifest.partial.jsonl"
     if not path.is_file():
         raise SystemExit(f"{root}: not a Native Exporter folder (manifest.partial.jsonl missing)")
-    records: dict[str, dict] = {}
-    order: list[str] = []
+    records: dict[tuple, dict] = {}
     for line in path.read_text("utf-8-sig", errors="replace").splitlines():
         line = line.strip()
         if not line:
@@ -1533,11 +1532,20 @@ def _read_manifest(root: Path) -> list[dict]:
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
-        key = rec.get("robloxPath") or json.dumps(rec.get("pathSegments")) or str(len(order))
-        if key not in records:
-            order.append(key)
-        records[key] = rec  # later lines replace earlier ones (resumed runs)
-    return [records[k] for k in order]
+        # Native siblings can share a display path. Live updates keep their ID
+        # across renames, and an older revision must not replace a newer one.
+        if rec.get("liveId") is not None:
+            key = ("live", rec["liveId"])
+            if key in records and rec.get("rev", 0) < records[key].get("rev", 0):
+                continue
+        elif rec.get("index") is not None:
+            key = ("native", rec["index"], rec.get("robloxPath"), tuple(rec.get("pathSegments") or ()))
+        elif rec.get("pathSegments") or rec.get("robloxPath"):
+            key = ("legacy", tuple(rec.get("pathSegments") or ()), rec.get("robloxPath"))
+        else:
+            key = ("anonymous", len(records))
+        records[key] = rec  # resumed legacy records retain their original position
+    return list(records.values())
 
 
 def _inside(root: Path, relative: str | None) -> Path | None:
@@ -1616,10 +1624,10 @@ def _script_entry(result: dict, texts: bool = False) -> tuple[dict, bytes | None
 
 def score_export(
     root: Path, compiler: Path, alts: list[tuple[str, Path]], progress=None, merge: bool = False
-) -> tuple[dict, dict[str, bytes]]:
-    """Score every script of an export. Returns the report and, with ``merge``, merged sources by robloxPath."""
+) -> tuple[dict, dict[int, bytes]]:
+    """Return the report and merged sources keyed by compacted manifest position."""
     scripts = []
-    merged_sources: dict[str, bytes] = {}
+    merged_sources: dict[int, bytes] = {}
     totals = Counter()
     for n, rec in enumerate(_read_manifest(root)):
         bc_path = _inside(root, rec.get("bytecodeFile"))
@@ -1641,10 +1649,10 @@ def score_export(
             continue
         result = pick(orig, compiler, candidates, merge=merge)
         entry, merged_source = _script_entry(result)
-        entry = {"robloxPath": rec.get("robloxPath"), "bytecodeFile": rec.get("bytecodeFile"),
+        entry = {"manifestIndex": n, "robloxPath": rec.get("robloxPath"), "bytecodeFile": rec.get("bytecodeFile"),
                  "sourceFile": rec.get("sourceFile"), **entry}  # fmt: skip
-        if merged_source is not None and rec.get("robloxPath"):
-            merged_sources[rec["robloxPath"]] = merged_source
+        if merged_source is not None:
+            merged_sources[n] = merged_source
         scripts.append(entry)
         _tally(totals, result)
         if result["best"] and src is not None and result["best"] != candidates[0][0]:
@@ -1712,7 +1720,7 @@ def score_folder(
 
 
 def write_best(
-    root: Path, report: dict, alts: list[tuple[str, Path]], out: Path, merged: dict[str, bytes] | None = None
+    root: Path, report: dict, alts: list[tuple[str, Path]], out: Path, merged: dict[int, bytes] | None = None
 ) -> int:
     """Copy the export to ``out`` with each script pointed at its best-scoring source.
 
@@ -1722,14 +1730,20 @@ def write_best(
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty")
     alt_dirs = dict(alts)
-    best_by_path = {s["robloxPath"]: s for s in report["scripts"]}
+    records = _read_manifest(root)
+    by_index = {s["manifestIndex"]: s for s in report["scripts"]}
+    for n, entry in by_index.items():
+        if not 0 <= n < len(records) or any(
+            entry.get(k) != records[n].get(k) for k in ("robloxPath", "bytecodeFile", "sourceFile")
+        ):
+            raise ValueError("Manifest changed after scoring")
     out.mkdir(parents=True, exist_ok=True)
     for name in ("manifest.json", "remotes.json", "remotes.partial.jsonl", "summary.json"):
         if (root / name).is_file():
             shutil.copy2(root / name, out / name)
     changed = 0
     lines = []
-    for rec in _read_manifest(root):
+    for n, rec in enumerate(records):
         rec = dict(rec)
         for key in ("sourceFile", "bytecodeFile"):
             src = _inside(root, rec.get(key))
@@ -1738,12 +1752,16 @@ def write_best(
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if not dst.exists():
                     shutil.copy2(src, dst)
-        entry = best_by_path.get(rec.get("robloxPath"))
+        entry = by_index.get(n)
         winner = entry and entry["best"]
-        merged_source = (merged or {}).get(rec.get("robloxPath"))
+        if winner:
+            matches = [c for c in entry["candidates"] if c["candidate"] == winner]
+            if len(matches) != 1 or matches[0].get("error"):
+                winner = None  # pick retains a fallback even when every compile failed
+        merged_source = (merged or {}).get(n)
         if merged_source is not None and entry and entry.get("bytecodeFile"):
             stem = Path(entry["bytecodeFile"]).stem
-            rel = f"sources/roundtrip-merged/{stem}.luau"
+            rel = f"sources/roundtrip-merged/{n}-{stem}.luau"
             (out / rel).parent.mkdir(parents=True, exist_ok=True)
             (out / rel).write_bytes(merged_source)
             rec["sourceFile"] = rel

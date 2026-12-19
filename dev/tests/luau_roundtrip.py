@@ -475,6 +475,60 @@ class ExportFolder(unittest.TestCase):
         after = sorted((p.relative_to(self.export), p.read_bytes()) for p in self.export.rglob("*") if p.is_file())
         self.assertEqual(before, after, "the input export must not change")
 
+    def test_best_preserves_same_path_and_unscored_records(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        records = [{**rec, "index": 1}, {**rec, "index": 2, "bytecodeFile": None},
+                   {**rec, "index": 3, "robloxPath": None, "pathSegments": ["Folder", "A"]},
+                   {**rec, "index": 4, "robloxPath": None, "pathSegments": ["Folder", "B"], "bytecodeFile": None}]
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), "utf-8")
+        alts = [("tovek", self.alt)]
+        report, merged = rt.score_export(self.export, Path("stub"), alts)
+        self.assertEqual(report["totals"]["scored"], 2)
+        out = self.tmp / "best"
+        self.assertEqual(rt.write_best(self.export, report, alts, out, merged), 2)
+        rows = rt._read_manifest(out)
+        self.assertEqual([r["decompiler"] for r in rows], ["tovek", "potassium"] * 2)
+        self.assertEqual(rows[1::2], records[1::2])
+
+    def test_shared_bytecode_stem_keeps_separate_merged_bodies(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        path.write_text("".join(json.dumps({**rec, "index": n}) + "\n" for n in (1, 2)), "utf-8")
+        report, _ = rt.score_export(self.export, Path("stub"), [])
+        for entry in report["scripts"]:
+            entry["merged"] = {"base": "primary", "swapped": {"alt": 1}}
+        out = self.tmp / "best"
+        merged = {0: b"return 1", 1: b"return 2"}
+        self.assertEqual(rt.write_best(self.export, report, [], out, merged), 2)
+        rows = rt._read_manifest(out)
+        self.assertEqual([(out / r["sourceFile"]).read_bytes() for r in rows], list(merged.values()))
+        path.write_text(json.dumps(rec) + "\n", "utf-8")
+        with self.assertRaisesRegex(ValueError, "Manifest changed"):
+            rt.write_best(self.export, report, [], self.tmp / "stale", merged)
+        self.assertFalse((self.tmp / "stale").exists())
+
+    def test_manifest_live_revisions_and_legacy_resume(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        latest = {**rec, "liveId": 1, "rev": 2}
+        other = {**rec, "liveId": 2, "rev": 1}
+        records = [latest, other, {**latest, "rev": 1, "robloxPath": "Old"}, rec, {**rec, "status": "failed"}]
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), "utf-8")
+        self.assertEqual(rt._read_manifest(self.export), [latest, other, records[-1]])
+
+    def test_failed_alternative_never_promoted(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        rec.update(sourceFile=None, status="failed")
+        path.write_text(json.dumps(rec) + "\n", "utf-8")
+        (self.alt / "abc.luau").write_bytes(b"invalid")
+        alts = [("tovek", self.alt)]
+        report, _ = rt.score_export(self.export, Path("stub"), alts)
+        out = self.tmp / "best"
+        self.assertEqual(rt.write_best(self.export, report, alts, out), 0)
+        self.assertEqual(rt._read_manifest(out), [rec])
+
     def test_compile_error_scores_zero(self):
         (self.export / "sources" / "abc.luau").write_text("local x = ", "utf-8")
         report, _ = rt.score_export(self.export, Path("stub"), [])
