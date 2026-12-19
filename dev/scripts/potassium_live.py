@@ -414,7 +414,7 @@ def write_evidence_overlay(live, out, place_id, session, log=None):
     return rev
 
 
-def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None, build_cache=None):
+def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None, build_cache=None, follow_base=None):
     stage = out / "_stage"
     fingerprint = {}
     pending = set()
@@ -427,6 +427,10 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     write_atomic(stage / "live-evidence.json", dumps(evidence_doc(merged, merged_listeners, merged_time)) + "\n")
 
     def restarted():
+        if follow_base is not None:
+            followed = resolve_follow(follow_base)
+            if followed is not None and followed != live:
+                return True
         meta = read_json(live / "manifest.json")
         now_session = meta.get("session") if isinstance(meta.get("session"), str) else read_json(live / "live-status.json").get("session")
         if expected_session is not None and now_session != expected_session:
@@ -674,7 +678,7 @@ class LiveReceiver:
         status = self.build(self.live, self.out, self.exe, self.keep, self.log, suppress_diff=self.pending_reset, session=self.session,
                             place_id=self.place_id, resets=self.resets, reason="reset" if self.pending_reset else "update",
                             expected_session=self.session, expected_size=size,
-                            **({"build_cache": self.build_cache} if self.build is build_generation else {}))
+                            **({"build_cache": self.build_cache, "follow_base": self.base} if self.build is build_generation else {}))
         if status == ABORTED:
             return None  # stay dirty; the next step sees the new session/size and starts the reset normally
         self.built = current

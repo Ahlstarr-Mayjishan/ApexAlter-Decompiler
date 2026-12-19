@@ -376,6 +376,27 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertEqual(self.first_build(agent, rx)["scripts"], 3)
         self.assertEqual([r["scripts"] for r in self.run_for(rx, 5)], [4])
 
+    def test_follow_changes_during_conversion(self):
+        agent = FakeAgent(self.base)
+        agent.stream(3)
+        agent.status("steady")
+        other = FakeAgent(self.base.parent / "game-777", place=777, session="cccccccc-3333")
+        other.stream(2)
+        other.status("steady")
+        rx = self.receiver()
+        original = live.run_exe
+
+        def racing(exe, args, log, capture=None):
+            live.run_exe = original
+            other.follow(self.base, "AHL Live/game-777")
+            return original(exe, args, log, capture)
+
+        live.run_exe = racing
+        self.assertIsNone(self.tick(rx))
+        self.assertFalse((self.out / "live-status.json").exists())
+        built = self.tick(rx)
+        self.assertEqual((built["generation"], built["placeId"], built["scripts"], built["reason"]), (1, 777, 2, "reset"))
+
     def test_follow_switch_and_rejections(self):
         agent = FakeAgent(self.base, place=1)
         agent.stream(2)
