@@ -185,29 +185,27 @@ def _classify_runtime_clones(export):
     for group in by_sig.values():
         if len(group) < 2:
             continue
-        templates = sorted(
-            [n for n in group if _is_template_script_path(n.segments)],
-            key=lambda n: (n.logical, n.id),
-        )
-        runtime_copies = sorted(
-            [n for n in group if _is_runtime_clone_path(n.segments)],
-            key=lambda n: (n.logical, n.id),
-        )
-        if templates and runtime_copies:
-            # Identical modules can exist in storage and several starter folders.
-            # Index once per signature and retain the sorted tie-break for duplicate paths.
+        runtime_copies = [n for n in group if _is_runtime_clone_path(n.segments)]
+        if not runtime_copies:
+            continue
+        runtime_copies.sort(key=lambda n: (n.logical, n.id))
+        templates = [n for n in group if _is_template_script_path(n.segments)]
+        if templates:
+            templates.sort(key=lambda n: (n.logical, n.id))
+            # Only ambiguous Players copies need a starter-path lookup.
             by_path = {}
-            for template in templates:
-                by_path.setdefault(tuple(template.segments), template)
+            if len(templates) > 1 and any(n.segments[0] == "Players" for n in runtime_copies):
+                for template in templates:
+                    by_path.setdefault(tuple(template.segments), template)
             for copy in runtime_copies:
                 canonical = templates[0]
-                if copy.segments[0] == "Players":
+                if by_path and copy.segments[0] == "Players":
                     path = _STARTER_PREFIX[copy.segments[2]] + tuple(copy.segments[3:])
                     canonical = by_path.get(path, canonical)
                 if copy.id != canonical.id:
                     clone_to_canonical[copy.id] = canonical.id
                     clone_counts[canonical.id] += 1
-        elif len(runtime_copies) >= 2 and len(runtime_copies) == len(group):
+        elif len(runtime_copies) == len(group):
             canonical = runtime_copies[0]
             for copy in runtime_copies[1:]:
                 clone_to_canonical[copy.id] = canonical.id
