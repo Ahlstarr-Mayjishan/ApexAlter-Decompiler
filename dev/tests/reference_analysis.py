@@ -941,6 +941,26 @@ return {}
         self.assertEqual(mapping["tool_copy"], "tool")
         self.assertNotIn("variant", mapping)
 
+    def test_search_prefix_filter_preserves_optional_and_alternative_matches(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("prefix", "Example", "specials", "Alpha7()\nreturn 1\n")
+        self.fixture.add("unicode", "ExampleUnicode", "specials", 'print("ſample7")\n')
+        self.fixture.write().graph()
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for pattern in (r"AlphaX?7", r"AlphaX(?#note)?7", r"AlphaX*7", r"AlphaX{0,2}7", r"Missing|Alpha7",
+                                r"X?Alpha7", r"Alpha[0-9]", r"(?i)alpha7"):
+                    self.assertEqual(idx.search_scripts(pattern, ignore_case=False)["count"], 1, pattern)
+                self.assertEqual(idx.search_scripts(r"ALPHA\d")["count"], 1)
+                self.assertEqual(idx.search_scripts(r"sample\d")["count"], 1)
+                self.assertEqual(idx.search_scripts(r"alpha\d", ignore_case=False)["count"], 0)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
     def test_symbol_search_groups_shared_definitions_but_keeps_call_sites(self):
         if str(ROOT / "scripts") not in sys.path:
             sys.path.insert(0, str(ROOT / "scripts"))

@@ -1533,11 +1533,17 @@ class GameRefIndex:
             raise QueryError(f"Invalid regex pattern: {err}") from err
         hits = []
         ok_paths = self.__dict__.setdefault("_ok_paths", {})
-        needle = pattern
         literal = not any(ch in ".^$*+?{}[]\\|()" for ch in pattern)
-        lit_ci = literal and ignore_case and pattern.isascii()
-        lit_cs = literal and not ignore_case
-        needle_l = pattern.lower()
+        needle = pattern if literal else ""
+        # Alternatives can bypass a prefix. Drop the last character because
+        # even a quantifier after an inline comment can make it optional.
+        if not literal and "|" not in pattern:
+            prefix = re.match(r"\^?([A-Za-z0-9_]+)", pattern)
+            if prefix:
+                needle = prefix[1][:-1]
+        lit_ci = bool(needle) and ignore_case and needle.isascii()
+        lit_cs = bool(needle) and not ignore_case
+        needle_l = needle.lower()
         use_db = self._db is not None and not self._full_loaded
         if use_db:
             rows = self._db.execute("SELECT id, node_json, readable FROM scripts").fetchall()
