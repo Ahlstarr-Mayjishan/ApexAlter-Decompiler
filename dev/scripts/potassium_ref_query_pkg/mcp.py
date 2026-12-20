@@ -943,13 +943,40 @@ class _IndexHolder:
         if resolved is None:
             raise QueryError(f"Invalid live-status.json under {self.path}")
         active, live = resolved
-        self.index = GameRefIndex(active, fast=True)
-        self._active, self._live = active, live
-        self._sig = self._signature(active, live)
+        self.index, self._active, self._live, self._sig = self._open_stable(active, live, self._signature(active, live))
         self._sync_overlay()
         if prewarm:
             self._prewarm_thread = threading.Thread(target=self._prewarm_loop, args=(prewarm_interval,), name="mcp-prewarm", daemon=True)
             self._prewarm_thread.start()
+
+    def _open_stable(self, active, live, sig):
+        # Never label an old SQLite handle with a newer snapshot's signature.
+        # Retry once if publication overlapped opening the index.
+        for attempt in range(2):
+            try:
+                index = GameRefIndex(active, fast=True)
+            except (OSError, QueryError, ValueError):
+                # A generation can be retired before its files are opened.
+                resolved = self._resolve() if attempt == 0 else None
+                if resolved is None or self._signature(*resolved) == sig:
+                    raise
+                active, live = resolved
+                sig = self._signature(active, live)
+                continue
+            try:
+                resolved = self._resolve()
+                if resolved is None:
+                    raise QueryError("Workspace status unavailable during index open")
+                active, live = resolved
+                current = self._signature(active, live)
+            except Exception:
+                _close_index(index)
+                raise
+            if sig == current:
+                return index, active, live, sig
+            _close_index(index)
+            sig = current
+        raise QueryError("Workspace changed repeatedly during index open")
 
     def _prewarm_once(self) -> bool:
         """Stage a fully loaded index for the current signature if neither the live index nor the staged one is warm for it."""
@@ -1054,7 +1081,15 @@ class _IndexHolder:
                     _close_index(old)
                 self._sync_overlay()
                 return self.index
-            new = warm if warm is not None else GameRefIndex(active, fast=True)
+            if warm is None:
+                new, active, live, sig = self._open_stable(active, live, sig)
+                if sig == self._sig:
+                    _close_index(new)
+                    self._live = live
+                    self._sync_overlay()
+                    return self.index
+            else:
+                new = warm
         except Exception:
             return self.index
         old = self.index
