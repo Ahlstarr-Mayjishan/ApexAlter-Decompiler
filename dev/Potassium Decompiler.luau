@@ -798,7 +798,26 @@ local function scanLiterals(text, ranges)
 			end
 			local ch = text:sub(e, e)
 			if ch == "\\" then
-				k = e + 2
+				-- a whole escape is one unit, so `\u{41}` never opens an interpolation
+				local kind = text:sub(e + 1, e + 1)
+				if kind == "" then
+					k = e + 1
+				elseif kind == "z" then
+					k = text:find("[^ \t\r\n\f\v]", e + 2) or size + 1
+				elseif kind == "x" then
+					k = e + 2 + (if text:match("^%x%x", e + 2) then 2 else 0)
+				elseif kind:match("^%d$") then
+					k = e + 1 + #text:match("^%d%d?%d?", e + 1)
+				elseif kind == "u" and text:sub(e + 2, e + 2) == "{" then
+					k = e + 3 + #text:match("^%x*", e + 3)
+					if text:sub(k, k) == "}" then
+						k += 1
+					end
+				elseif kind == "\r" and text:sub(e + 2, e + 2) == "\n" then
+					k = e + 3
+				else
+					k = e + 2
+				end
 			elseif ch == "`" then
 				local frame = table.remove(stack)
 				table.insert(ranges, { frame[1], e - 1, true })

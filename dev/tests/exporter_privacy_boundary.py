@@ -67,6 +67,14 @@ ESCAPED_CASES = [
     (r"return 'Test\65 \x54estUserA'", r"return 'Test\65 LocalPlayer'"),
     ('return "a\\\nTestUser\\x41"', 'return "a\\\nLocalPlayer"'),
     (r'return "\n\t\x41\065\u{263A}\\ \xA3\200\x4 \q 21 \1234 \u{110000}"', None),
+    # backtick segmentation: every escape is consumed as a unit before `{` is considered
+    (r"return `Tes\u{74}UserA{x}`", r"return `LocalPlayer{x}`"),
+    (r"return `\u{41}TestUserA`", r"return `\u{41}TestUserA`"),
+    (r"return `\u{54}estUserA{x}`", r"return `LocalPlayer{x}`"),
+    (r"return `{x}TestUserA\u{7B}`", r"return `{x}LocalPlayer\u{7B}`"),
+    (r"return `\{TestUserA}`", r"return `\{LocalPlayer}`"),
+    (r'return `{f("}")}TestUserA`', r'return `{f("}")}LocalPlayer`'),
+    (r"return `\n\t\x41\065\u{263A}\\ \` \{ \z   x \q \1234 \u{110000}\xZ`", None),
     (r'return "\\"', None),
     # non-ASCII names (fake DisplayName `Càfe` = UTF-8 C3 A0 inside): escape bytes decode as raw bytes and match as UTF-8
     (r'return "C\xC3\xA0fe \67\195\160fe C\xc3\160fe Càfe \u{43}\u{E0}fe Cà\x66e C\xC3\xA0\x66\x65"', r'return "LocalPlayer LocalPlayer LocalPlayer LocalPlayer LocalPlayer LocalPlayer LocalPlayer"'),

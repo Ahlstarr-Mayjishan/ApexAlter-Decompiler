@@ -127,8 +127,8 @@ def _scan_literals(text, out, groups):
                 return
             at = e.start()
             ch = text[at]
-            if ch == "\\":
-                k = at + 2
+            if ch == "\\":  # a whole escape is one unit, so `\u{41}` never opens an interpolation
+                k = _DECODE_ESCAPE.match(text, at).end()
             elif ch == "`":
                 f = stack.pop()
                 out.append((f[0], at + 1, f[1], at, "b"))
