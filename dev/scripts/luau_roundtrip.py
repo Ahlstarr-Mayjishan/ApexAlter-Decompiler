@@ -1740,6 +1740,18 @@ def score_folder(
     return {"schema": SCHEMA, "totals": dict(sorted(totals.items())), "scripts": scripts, "cases": cases}
 
 
+def _read_regression_report(path: Path) -> dict:
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON field in folder report")
+            result[key] = value
+        return result
+
+    return json.loads(path.read_text("utf-8"), object_pairs_hook=unique_fields)
+
+
 def regression_report(before: dict, after: dict) -> dict:
     """Compare final scores on identical folder inputs. Indices are zero-based positions in cases."""
     def inventory(report):
@@ -1974,11 +1986,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "regress":
         try:
-            diff = regression_report(*(json.loads(p.read_text("utf-8")) for p in (args.before, args.after)))
+            diff = regression_report(*(_read_regression_report(p) for p in (args.before, args.after)))
         except OSError:
             print("Cannot read both folder reports", file=sys.stderr)
             return 2
-        except (UnicodeError, json.JSONDecodeError):
+        except (UnicodeError, json.JSONDecodeError, RecursionError):
             print("Invalid report encoding or JSON", file=sys.stderr)
             return 2
         except ValueError as exc:

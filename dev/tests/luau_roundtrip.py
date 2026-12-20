@@ -501,6 +501,20 @@ class ExportFolder(unittest.TestCase):
                 self.assertGreater(diff["pairedMeanDelta"], 0)
                 self.assertEqual(diff["exactLost"], 1)
 
+    def test_regress_cli_rejects_ambiguous_or_excessively_nested_reports(self):
+        row = {"id": "1" * 64, "input": "2" * 64, "status": "scored", "score": 1, "functionScores": [1]}
+        valid = json.dumps({"cases": [row]})
+        old, new = self.tmp / "old.json", self.tmp / "new.json"
+        old.write_text(valid, "utf-8")
+        for bad in (valid.replace('"functionScores":', '"functionScores": [0], "functionScores":'),
+                    '{"cases": [],' + valid[1:], "[" * 5000 + "]" * 5000):
+            new.write_text(bad, "utf-8")
+            with self.subTest(size=len(bad)), contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(rt.main(["regress", str(old), str(new)]), 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertNotIn(row["input"], stderr.getvalue())
+
     def test_regress_missing_prototypes_and_example_budget(self):
         def report(scores):
             return {"cases": [{"id": "1" * 64, "input": "2" * 64, "status": "scored",
