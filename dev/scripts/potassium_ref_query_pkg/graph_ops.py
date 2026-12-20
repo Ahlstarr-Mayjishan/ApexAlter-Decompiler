@@ -35,7 +35,10 @@ class TypedGraph:
     def __init__(self, graph: dict):
         self.graph = graph
         self.clone_map = (graph.get("dedup") or {}).get("canonicalMap") or {}
-        self.clone_set = self.clone_map.keys()
+        # Shared bytes do not imply shared dependencies. Keep analyzed instances
+        # separate and only alias clones without their own analysis record.
+        analyzed = graph.get("scripts") or {}
+        self.clone_set = self.clone_map.keys() - analyzed.keys()
         self.nodes_raw = {n["id"]: n for n in graph.get("nodes", [])}
         self.health_map = (graph.get("decompileHealth") or {}).get("perScript") or {}
 
@@ -46,18 +49,20 @@ class TypedGraph:
         self.in_edges: dict[str, list[dict]] = defaultdict(list)
 
         self._build()
-        # Keep exact clone paths out of fuzzy matching, including stale aliases.
-        self.clone_paths = defaultdict(set)
-        for copy, owner in self.clone_map.items():
+        # Preserve exact paths, including stale aliases, before fuzzy matching.
+        paths = defaultdict(set)
+        for nid, node in self.vnodes.items():
+            paths[node["fullPath"].lower()].add(nid)
+        for copy in self.clone_set:
+            owner = self.clone_map[copy]
             path = self.nodes_raw.get(copy, {}).get("logicalPath")
             if path:
-                self.clone_paths[path.lower()].add(owner)
-        # A different script can share a clone path. Preserve direct lookup in that case.
-        if self.clone_paths:
-            for nid, node in self.vnodes.items():
-                path = node["fullPath"].lower()
-                if path in self.clone_paths:
-                    self.clone_paths[path].add(nid)
+                paths[path.lower()].add(owner)
+        self.exact_paths = {
+            path: sorted((nid for nid in ids if nid in self.vnodes),
+                         key=lambda nid: (self.vnodes[nid]["fullPath"].lower() != path, nid))
+            for path, ids in paths.items()
+        }
 
     def _is_library(self, node_id: str) -> bool:
         h = self.health_map.get(node_id)
@@ -87,7 +92,7 @@ class TypedGraph:
         self.in_edges[dst].append(rec)
 
     def _build(self) -> None:
-        # 1. Register all canonical script & remote nodes
+        # 1. Register script instances and remote nodes
         for nid, n in self.nodes_raw.items():
             if nid in self.clone_set:
                 continue
@@ -139,32 +144,27 @@ class TypedGraph:
 
         # Protocol commands aggregate multiple call sites and cannot label an individual edge.
         # 3. Add State Bus edges (Attributes & CollectionService Tags)
+        # The analyzer records literal state operations once per shared source.
+        # Relative require targets above remain local to each instance.
+        copies = defaultdict(list)
+        for copy, owner in sorted(self.clone_map.items()):
+            if copy in self.vnodes and owner in self.vnodes:
+                copies[owner].append(copy)
         sbus = self.graph.get("stateBus") or {}
         for bucket, prefix, kind_name in (("attributes", "attr:", "attribute"), ("tags", "tag:", "tag")):
             for item in sbus.get(bucket) or []:
                 bkey = prefix + item["key"]
                 self._ensure_node(bkey, kind_name, f"{kind_name.capitalize()}: {item['key']}", kind_name)
-                for w in item.get("writers", []):
-                    sid = w.get("script")
-                    if sid in self.vnodes:
-                        sig = (sid, bkey, "state_write")
-                        if sig not in seen:
-                            seen.add(sig)
-                            self._add_edge(sid, bkey, "state_write", w.get("api", "write"), w.get("line"))
-                for r in item.get("listeners", []):
-                    sid = r.get("script")
-                    if sid in self.vnodes:
-                        sig = (bkey, sid, "state_listen")
-                        if sig not in seen:
-                            seen.add(sig)
-                            self._add_edge(bkey, sid, "state_listen", r.get("api", "listen"), r.get("line"))
-                for r in item.get("readers", []):
-                    sid = r.get("script")
-                    if sid in self.vnodes:
-                        sig = (bkey, sid, "state_read")
-                        if sig not in seen:
-                            seen.add(sig)
-                            self._add_edge(bkey, sid, "state_read", r.get("api", "read"), r.get("line"))
+                for bucket_name, role in (("writers", "write"), ("listeners", "listen"), ("readers", "read")):
+                    kind = "state_" + role
+                    for site in item.get(bucket_name, []):
+                        owner = site.get("script")
+                        if owner not in self.vnodes or (owner, bkey, kind) in seen:
+                            continue
+                        seen.add((owner, bkey, kind))
+                        for sid in (owner, *copies.get(owner, ())):
+                            src, dst = (sid, bkey) if role == "write" else (bkey, sid)
+                            self._add_edge(src, dst, kind, site.get("api", role), site.get("line"))
 
     def resolve_seeds(self, query: str, limit: int = 5) -> list[str]:
         """Find best-matching graph node IDs for any Script, Remote, Attribute, or Tag query."""
@@ -177,11 +177,12 @@ class TypedGraph:
         if key in self.clone_map:
             owner = self.clone_map[key]
             return [owner] if owner in self.vnodes else []
-        if q in self.clone_paths:
-            owners = (n for n in self.clone_paths[q] if n in self.vnodes)
-            return sorted(owners, key=lambda n: (self.vnodes[n]["fullPath"].lower() != q, n))[:limit]
+        if q in self.exact_paths:
+            return self.exact_paths[q][:limit]
         scored = []
         for nid, info in self.vnodes.items():
+            if nid in self.clone_map:
+                continue  # Keep fuzzy searches focused on templates.
             fp = info["fullPath"].lower()
             lbl = info["label"].lower()
             leaf = fp.split("/")[-1]
@@ -200,11 +201,11 @@ class TypedGraph:
         scored.sort()
         return [item[4] for item in scored[:limit]]
 
-    def _ambiguous_clone(self, query: str, seeds: list[str]) -> dict | None:
-        # A path can name several different source owners. Never infer a route from ID order.
-        if len(seeds) > 1 and query.strip().lower() in self.clone_paths:
-            return {"query": query, "found": False, "error": "Ambiguous runtime path. Query by node ID.",
-                    "candidateIds": seeds}
+    def _ambiguous_path(self, query: str, seeds: list[str]) -> dict | None:
+        if len(seeds) > 1 and query.strip().lower() in self.exact_paths:
+            candidates = self.exact_paths[query.strip().lower()]
+            return {"query": query, "found": False, "error": "Ambiguous path. Query by node ID.",
+                    "candidateIds": candidates[:30], "candidateCount": len(candidates)}
         return None
 
     def format_mermaid(self, node_ids: list[str], edges: list[dict], direction: str = "LR") -> str:
@@ -259,7 +260,7 @@ class TypedGraph:
         seeds = self.resolve_seeds(query, limit=3)
         if not seeds:
             return {"query": query, "found": False, "error": "No matching script, remote, attribute, or tag found"}
-        if error := self._ambiguous_clone(query, seeds):
+        if error := self._ambiguous_path(query, seeds):
             return error
         root = seeds[0]
         max_depth = max(1, min(int(depth), 4))
@@ -337,7 +338,7 @@ class TypedGraph:
             return {"found": False, "error": f"Destination not found: {dst_query}"}
 
         for query, seeds in ((src_query, src_seeds), (dst_query, dst_seeds)):
-            if error := self._ambiguous_clone(query, seeds):
+            if error := self._ambiguous_path(query, seeds):
                 return error
         src, dst = src_seeds[0], dst_seeds[0]
         limit_hops = max(1, min(int(max_hops), 10))
@@ -398,6 +399,9 @@ class TypedGraph:
                 "walkFrom": current, "walkTo": nxt, "reversed": reverse, "kind": edge["kind"],
                 "scriptId": self._script_endpoint(edge), "line": edge.get("line"),
             })
+            sid = evidence[-1]["scriptId"]
+            if edge["kind"].startswith("state_") and sid in self.clone_map:
+                evidence[-1]["sharedSourceId"] = self.clone_map[sid]
             path_nodes.append(nxt)
 
         return {
@@ -422,7 +426,7 @@ class TypedGraph:
         seeds = self.resolve_seeds(query, limit=3)
         if not seeds:
             return {"query": query, "found": False, "error": "No matching script, remote, attribute, or tag found"}
-        if error := self._ambiguous_clone(query, seeds):
+        if error := self._ambiguous_path(query, seeds):
             return error
         root = seeds[0]
         max_depth = max(1, min(int(depth), 5))

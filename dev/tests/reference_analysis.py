@@ -835,6 +835,62 @@ return {}
         data["nodes"].append(dict(id="variant", className="ModuleScript", logicalPath=path))
         self.assertEqual(TypedGraph(data).analyze_impact(path)["candidateIds"], ["variant", "b"])
 
+    def test_trace_duplicate_exact_paths_do_not_guess_by_degree(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        path = "Modules/Shared"
+        nodes = [dict(id=sid, className="ModuleScript", logicalPath=path)
+                 for sid in ("d", "b", "c", "a")]
+        nodes.append(dict(id="end", className="ModuleScript", logicalPath="Modules/End"))
+        edges = [dict(kind="require", source="d", target="end", line=7),
+                 dict(kind="require", source="end", target="d", line=11)]
+        for ordered in (nodes, list(reversed(nodes))):
+            graph = TypedGraph({"nodes": ordered, "edges": edges})
+            for result in (graph.find_shortest_path(path, "end"), graph.find_shortest_path("end", path),
+                           graph.render_subgraph(" modules/SHARED "), graph.analyze_impact(path)):
+                self.assertFalse(result["found"])
+                self.assertEqual(result["candidateIds"], ["a", "b", "c", "d"])
+                self.assertEqual(result["candidateCount"], 4)
+            self.assertFalse(graph.find_shortest_path("a", "end")["found"])
+            route = graph.find_shortest_path("d", "end")
+            self.assertEqual(route["evidence"][0]["line"], 7)
+            self.assertFalse(route["usedUndirectedFallback"])
+            self.assertEqual(graph.resolve_seeds("Modules/End"), ["end"])
+
+    def test_trace_keeps_relative_dependencies_of_analyzed_clones(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        for sid, parent, value in (("template", "specials", 1), ("copy", "world", 2)):
+            self.fixture.add(sid, "Shared", parent, "return require(script.Parent.Config)")
+            self.fixture.add(sid + "_config", "Config", parent, f"return {value}")
+        self.fixture.add("consumer", "Consumer", "world", "return require(script.Parent.Shared)")
+        data = self.fixture.write().graph()
+        self.assertEqual(data["dedup"]["canonicalMap"]["copy"], "template")
+        graph = TypedGraph(data)
+        for query in ("copy", "Workspace/Shared"):
+            result = graph.find_shortest_path(query, "copy_config")
+            self.assertTrue(result["found"])
+            self.assertEqual(result["evidence"][0]["scriptId"], "copy")
+            self.assertFalse(graph.find_shortest_path(query, "template_config")["found"])
+        route = graph.find_shortest_path("consumer", "copy_config")
+        self.assertEqual([r["scriptId"] for r in route["evidence"]], ["consumer", "copy"])
+        self.assertTrue(graph.find_shortest_path("template", "template_config")["found"])
+
+    def test_trace_shared_state_sites_keep_instance_and_owner(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        for role, kind in (("writers", "write"), ("readers", "read"), ("listeners", "listen")):
+            graph = TypedGraph({
+                "nodes": [dict(id=k, className="ModuleScript", logicalPath=k) for k in ("copy", "original")],
+                "scripts": {"copy": {}, "original": {}},
+                "dedup": {"canonicalMap": {"copy": "original"}},
+                "stateBus": {"tags": [{"key": "Ready", role: [{"script": "original", "line": 8}]}]},
+            })
+            src, dst = ("copy", "tag:Ready") if role == "writers" else ("tag:Ready", "copy")
+            for start, end in ((src, dst), (dst, src)):
+                step = graph.find_shortest_path(start, end)["evidence"][0]
+                self.assertEqual((step["kind"], step["scriptId"], step["sharedSourceId"], step["line"]),
+                                 ("state_" + kind, "copy", "original", 8))
+                self.assertEqual(step["reversed"], start == dst)
+
     def test_trace_proof_require_diamond(self):
         from potassium_ref_query_pkg.graph_ops import TypedGraph
         graph = TypedGraph({
