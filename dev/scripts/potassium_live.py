@@ -247,13 +247,7 @@ def stage_input(live, stage, file_hashes=None, pending=None):
     stage.mkdir(parents=True, exist_ok=True)
     for sub in ("sources", "bytecode"):
         (stage / sub).mkdir(exist_ok=True)
-    meta = {}
-    meta_path = live / "manifest.json"
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
-        except ValueError:
-            meta = {}
+    meta = read_json(live / "manifest.json")
     meta.update({"schemaVersion": 2, "format": "potassium-native-export", "formatVersion": 1})
     write_atomic(stage / "manifest.json", dumps(meta) + "\n")
     kept = []
@@ -529,7 +523,8 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     return status
 
 
-def signature(live):
+def signature(live, meta=None):
+    # Only the last component can be applied as an evidence overlay.
     parts = []
     for name in ("manifest.partial.jsonl", "remotes.partial.jsonl", "evidence.partial.jsonl"):
         path = live / name
@@ -538,6 +533,11 @@ def signature(live):
             parts.append((stat.st_size, stat.st_mtime_ns))
         except FileNotFoundError:
             parts.append(None)
+    # Reuse the identity read. Equal metadata must not reset a failed build's
+    # retry budget just because the writer touched or reformatted the file.
+    if meta is None:
+        meta = read_json(live / "manifest.json")
+    parts.insert(-1, dumps(meta) if meta else None)
     return tuple(parts)
 
 
@@ -582,8 +582,9 @@ def resolve_follow(base):
     return candidate if candidate.is_dir() else None
 
 
-def agent_identity(live):
-    meta = read_json(live / "manifest.json")
+def agent_identity(live, meta=None):
+    if meta is None:
+        meta = read_json(live / "manifest.json")
     status = read_json(live / "live-status.json")
     session = meta.get("session") if isinstance(meta.get("session"), str) else None
     if session is None and isinstance(status.get("session"), str):
@@ -640,8 +641,9 @@ class LiveReceiver:
             self.place_id = None
             self.session, self.prev_size, self.seen = None, None, None
             self._begin_reset(now, f"following {followed.name}")
-        current = signature(self.live)
-        session, place, phase = agent_identity(self.live)
+        meta = read_json(self.live / "manifest.json")
+        current = signature(self.live, meta)
+        session, place, phase = agent_identity(self.live, meta)
         size = current[0][0] if current[0] else -1
         shrank = self.prev_size is not None and size >= 0 and size < self.prev_size
         changed_session = session is not None and self.session is not None and session != self.session
@@ -662,7 +664,7 @@ class LiveReceiver:
             self.built = self.seen = None
         # New structural input gets its own attempt budget. Evidence alone must
         # never revive an exhausted conversion or publish over the old workspace.
-        if self.seen is None or current[:2] != self.seen[:2]:
+        if self.seen is None or current[:-1] != self.seen[:-1]:
             self.retry_at = None
         if current != self.seen:
             self.seen, self.last_change = current, now
@@ -670,13 +672,13 @@ class LiveReceiver:
             return None
         if self.wait_start is None:
             self.wait_start = now
-        # Only manifest/remotes changes need a rebuild once a generation exists; evidence alone goes through the overlay.
-        key = slice(None) if self.built is None else slice(0, 2)
+        # Only manifest, metadata or remotes changes need a rebuild once a generation exists; evidence alone goes through the overlay.
+        key = slice(None) if self.built is None else slice(0, -1)
         dirty = current[key] != (self.built or ())[key] and any(current)
         self.dirty_since = (now if self.dirty_since is None else self.dirty_since) if dirty else None
         if not dirty:
             if (self.built is not None and not self.once and not self.waiting and not self.pending_reset
-                    and current[2] != self.built[2] and now - (self.last_overlay if self.last_overlay is not None else -1e9) >= self.overlay_interval):
+                    and current[-1] != self.built[-1] and now - (self.last_overlay if self.last_overlay is not None else -1e9) >= self.overlay_interval):
                 self.last_overlay = now
                 if write_evidence_overlay(self.live, self.out, self.place_id, self.session, self.log) is not None:
                     self.overlays += 1

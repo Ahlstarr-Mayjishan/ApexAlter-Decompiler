@@ -168,6 +168,35 @@ class ReceiverStateTests(unittest.TestCase):
         agent.stream(1)
         self.assertEqual(self.run_for(rx, 3)[0]["scripts"], 2)
 
+    def test_late_metadata_rebuilds_without_journal_append(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx, scripts=1)
+        meta = self.base / "manifest.json"
+        doc = json.loads(meta.read_text(encoding="utf8"))
+        doc["placeVersion"] = 42
+        meta.write_text(json.dumps(doc), encoding="utf8")
+        self.assertEqual([g["generation"] for g in self.run_for(rx, 4)], [2])
+        self.assertEqual(live.read_json(self.out / "_stage/manifest.json")["placeVersion"], 42)
+        prior = live.signature(self.base)
+        meta.write_text(json.dumps(doc, indent=2), encoding="utf8")
+        self.assertEqual(live.signature(self.base), prior)
+        self.assertEqual(self.run_for(rx, 4), [])
+        self.assertEqual(len(self.builds), 2)
+        stamp = meta.stat().st_mtime_ns
+        doc["placeVersion"] = 43
+        meta.write_text(json.dumps(doc, indent=2), encoding="utf8")
+        os.utime(meta, ns=(stamp, stamp))
+        self.assertEqual([g["generation"] for g in self.run_for(rx, 4)], [3])
+
+    def test_non_object_metadata_uses_same_fallback_as_identity(self):
+        agent = FakeAgent(self.base)
+        agent.stream(1)
+        agent.status("steady")
+        (self.base / "manifest.json").write_text("null", encoding="utf8")
+        rx = self.receiver()
+        self.assertEqual(self.tick(rx)["scripts"], 1)
+
     def test_same_size_replacement(self):
         agent = FakeAgent(self.base)
         agent.stream(1)
