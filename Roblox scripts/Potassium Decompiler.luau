@@ -447,6 +447,93 @@ local function knownUserIdDigits(digits)
 	end
 	return knownUserId(tonumber(digits))
 end
+-- End (exclusive) of the whitespace run starting at `pos`; `pos` itself when there is none. The class is Python's `\s` on
+-- a decoded value: ASCII space, \t \n \r \f \v, 0x1C-0x1F, and as UTF-8 U+0085, U+00A0, U+1680, U+2000-200A, U+2028,
+-- U+2029, U+202F, U+205F, U+3000. One pass, so a long run costs its length once.
+local function gapEnd(text, pos)
+	while true do
+		local b = text:byte(pos)
+		if b == nil then
+			return pos
+		elseif b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31) then
+			pos += 1
+		elseif b == 0xC2 then
+			local c = text:byte(pos + 1)
+			if c ~= 0x85 and c ~= 0xA0 then
+				return pos
+			end
+			pos += 2
+		elseif b == 0xE1 then
+			if text:byte(pos + 1) ~= 0x9A or text:byte(pos + 2) ~= 0x80 then
+				return pos
+			end
+			pos += 3
+		elseif b == 0xE2 then
+			local c, d = text:byte(pos + 1), text:byte(pos + 2)
+			if c == 0x80 and d ~= nil and ((d >= 0x80 and d <= 0x8A) or d == 0xA8 or d == 0xA9 or d == 0xAF) then
+				pos += 3
+			elseif c == 0x81 and d == 0x9F then
+				pos += 3
+			else
+				return pos
+			end
+		elseif b == 0xE3 then
+			if text:byte(pos + 1) ~= 0x80 or text:byte(pos + 2) ~= 0x80 then
+				return pos
+			end
+			pos += 3
+		else
+			return pos
+		end
+	end
+end
+-- Words of a lowered identity (split on the whitespace class above).
+local function identityWords(key)
+	local words, pos, size = {}, 1, #key
+	while pos <= size do
+		local after = gapEnd(key, pos)
+		if after > pos then
+			pos = after
+		else
+			local stop = pos
+			while stop <= size and gapEnd(key, stop) == stop do
+				stop += 1
+			end
+			table.insert(words, key:sub(pos, stop - 1))
+			pos = stop
+		end
+	end
+	return words
+end
+-- First match of identity `m` in `lowered` at or after `pos`, as first, last. Words of a multi-word name are separated by
+-- one or more whitespace characters (Python: `\s+` between the words); a one-word name is a plain find.
+local function findIdentity(lowered, m, pos)
+	local words = m.words
+	if #words <= 1 then
+		return lowered:find(m.text, pos, true)
+	end
+	local first = words[1]
+	while true do
+		local i, j = lowered:find(first, pos, true)
+		if i == nil then
+			return nil
+		end
+		local at, ok = j + 1, true
+		for w = 2, #words do
+			local after = gapEnd(lowered, at)
+			local word = words[w]
+			if after == at or lowered:sub(after, after + #word - 1) ~= word then
+				ok = false
+				break
+			end
+			at = after + #word
+		end
+		if ok then
+			return i, at - 1
+		end
+		pos = i + 1
+	end
+end
 -- Matcher over lowered identities, longest first; rebuilt only when the identity set changes.
 local function privacyMatcher()
 	if privacy.matcher ~= nil and privacy.matcherVersion == privacy.version then
@@ -456,6 +543,7 @@ local function privacyMatcher()
 	for _, candidate in ipairs(privacy.nameList) do
 		table.insert(list, {
 			text = candidate,
+			words = identityWords(candidate),
 			short = #candidate < 3,
 			isLocal = privacy.labels[candidate] == "<LocalPlayer>",
 			isUser = privacy.entries[candidate].isUser,
@@ -615,7 +703,7 @@ local function privacyScrub(text, labelLocal, labelOther, labelId, usersOnly, in
 		for _, m in ipairs(matcher) do
 			local pos, cursor, out = 1, 1, nil
 			while true and (m.isUser or not usersOnly) do
-				local i, j = lowered:find(m.text, pos, true)
+				local i, j = findIdentity(lowered, m, pos)
 				if not i then
 					break
 				end
@@ -1012,7 +1100,7 @@ local function matchSpans(text)
 		for _, m in ipairs(matcher) do
 			local pos, cursor, out = 1, 1, nil
 			while true do
-				local i, j = lowered:find(m.text, pos, true)
+				local i, j = findIdentity(lowered, m, pos)
 				if not i then
 					break
 				end
@@ -1075,7 +1163,7 @@ end
 local function sourceMayContainIdentity(text)
 	local lowered = lowerFull(text)
 	for _, m in ipairs(privacyMatcher()) do
-		if lowered:find(m.text, 1, true) then
+		if findIdentity(lowered, m, 1) then
 			return true
 		end
 	end

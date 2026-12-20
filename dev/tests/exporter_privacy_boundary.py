@@ -75,6 +75,21 @@ ESCAPED_CASES = [
     (r"return `\{TestUserA}`", r"return `\{LocalPlayer}`"),
     (r'return `{f("}")}TestUserA`', r'return `{f("}")}LocalPlayer`'),
     (r"return `\n\t\x41\065\u{263A}\\ \` \{ \z   x \q \1234 \u{110000}\xZ`", None),
+    # multi-word DisplayName `Blue Moon`: any whitespace run between the words (Python `\\s+`); no gap or `\\z` is no match
+    ("return `Blue\tMoon{x}`", "return `LocalPlayer{x}`"),
+    (r"return `Blue\tMoon{x}`", r"return `LocalPlayer{x}`"),
+    ('return "Blue\tMoon"', 'return "LocalPlayer"'),
+    ('return "Blue  Moon"', 'return "LocalPlayer"'),
+    (r'return "Blue\nMoon"', r'return "LocalPlayer"'),
+    ('return "Blue\\\nMoon"', 'return "LocalPlayer"'),
+    (r'return "Blue\z   Moon"', None),
+    ('return "BlueMoon"', None),
+    ("-- Blue   Moon\n", "-- LocalPlayer\n"),
+    ("return [[blue \r\n MOON]]", "return [[LocalPlayer]]"),
+    ('return "Blue\u00a0Moon Blue\u2003Moon"', 'return "LocalPlayer LocalPlayer"'),
+    (r'return "Blue\xC2\xA0Moon Blue\u{2003}Moon Blue\x1fMoon"', r'return "LocalPlayer LocalPlayer LocalPlayer"'),
+    ('return "Blue\u200bMoon Blue-Moon"', None),
+    ('return "Blue Moons Blue Moon"', 'return "Blue Moons LocalPlayer"'),
     (r'return "\\"', None),
     # non-ASCII names (fake DisplayName `Càfe` = UTF-8 C3 A0 inside): escape bytes decode as raw bytes and match as UTF-8
     (r'return "C\xC3\xA0fe \67\195\160fe C\xc3\160fe Càfe \u{43}\u{E0}fe Cà\x66e C\xC3\xA0\x66\x65"', r'return "LocalPlayer LocalPlayer LocalPlayer LocalPlayer LocalPlayer LocalPlayer LocalPlayer"'),
@@ -100,6 +115,7 @@ def python_names():
     names.user_ids.update((123456789, 321, 123456789012345))
     names.add("TestUserA", local=True)
     names.add("C\u00e0fe", local=True)
+    names.add("Blue Moon", local=True, display=True)
     return names
 
 
@@ -108,7 +124,7 @@ def parity_block():
     lines = ["-- parity: Python scrub_source_text / scrub vs exporter privacySource / privacyScrub",
              "privacy.nameList = {}", "privacy.userIds = {}",
              "privacy.userIds[123456789] = true", "privacy.userIds[321] = true", "privacy.userIds[123456789012345] = true",
-             'privacyAddIdentity("TestUserA", "<LocalPlayer>", true)', "privacyAddIdentity(" + lua_str("C\u00e0fe") + ', "<LocalPlayer>", true)', "privacy.version += 1",
+             'privacyAddIdentity("TestUserA", "<LocalPlayer>", true)', "privacyAddIdentity(" + lua_str("C\u00e0fe") + ', "<LocalPlayer>", true)', 'privacyAddIdentity("Blue Moon", "<LocalPlayer>", false)', "privacy.version += 1",
              "local sourceCases, plainCases = {}, {}"]
     for case in SOURCE_CASES:
         lines.append("table.insert(sourceCases, { %s, %s })" % (lua_str(case), lua_str(names.scrub_source_text(case))))
