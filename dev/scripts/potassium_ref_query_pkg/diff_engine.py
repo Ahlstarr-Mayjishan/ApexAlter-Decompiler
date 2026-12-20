@@ -97,14 +97,21 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
     new_ref, new_g = _load_graph(Path(new_ws))
 
     # 1. Remote protocol & command diff
-    old_proto = {p["logicalPath"]: p for p in old_g.get("protocol", [])}
-    new_proto = {p["logicalPath"]: p for p in new_g.get("protocol", [])}
+    def commands_by_path(graph):
+        # IDs can change between exports. Compare the observed command union per path.
+        result = defaultdict(set)
+        for row in graph.get("protocol") or []:
+            result[row["logicalPath"]].update(row.get("commands") or ())
+        return result
+
+    old_proto = commands_by_path(old_g)
+    new_proto = commands_by_path(new_g)
     remotes_added = sorted(set(new_proto) - set(old_proto))
     remotes_removed = sorted(set(old_proto) - set(new_proto))
     remote_cmd_changes = []
     for path in sorted(set(old_proto) & set(new_proto)):
-        oc = set(old_proto[path].get("commands") or [])
-        nc = set(new_proto[path].get("commands") or [])
+        oc = old_proto[path]
+        nc = new_proto[path]
         if oc != nc:
             remote_cmd_changes.append({
                 "remote": path,
@@ -325,11 +332,12 @@ def format_diff_markdown(diff: dict) -> str:
         for rc in diff["remotes"]["commandChanges"][:15]:
             lines.append(f"- `~` `{rc['remote']}`: +{rc['addedCommands']} -{rc['removedCommands']}")
         lines.append("")
-    if diff["stateBus"]["attributesAdded"] or diff["stateBus"]["attributesRemoved"]:
+    bus = diff["stateBus"]
+    if any(bus.values()):
         lines.append("## State Bus Changes")
-        if diff["stateBus"]["attributesAdded"]:
-            lines.append("- Attributes added: " + ", ".join(f"`{a}`" for a in diff["stateBus"]["attributesAdded"][:15]))
-        if diff["stateBus"]["attributesRemoved"]:
-            lines.append("- Attributes removed: " + ", ".join(f"`{a}`" for a in diff["stateBus"]["attributesRemoved"][:15]))
+        for key, label in (("attributesAdded", "Attributes added"), ("attributesRemoved", "Attributes removed"),
+                           ("tagsAdded", "Tags added"), ("tagsRemoved", "Tags removed")):
+            if bus.get(key):
+                lines.append(f"- {label}: " + ", ".join(f"`{a}`" for a in bus[key][:15]))
         lines.append("")
     return "\n".join(lines) + "\n"

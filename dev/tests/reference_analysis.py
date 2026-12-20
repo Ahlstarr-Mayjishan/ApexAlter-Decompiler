@@ -1126,6 +1126,28 @@ return {}
         ])
         self.assertEqual(disambig, ["LootObject", "Combat/Ping", "Map/Ping"])
 
+    def test_diff_protocol_order_and_tag_only_changes(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces, format_diff_markdown
+        old, new = self.base / "old", self.base / "new"
+        def write(root, commands, tag):
+            folder = root / "_ref"
+            folder.mkdir(parents=True, exist_ok=True)
+            graph = dict(nodes=[], protocol=[dict(logicalPath="Shared", commands=row) for row in commands],
+                         stateBus=dict(tags=[dict(key=tag)]))
+            (folder / "graph.json").write_bytes(ref.json_bytes(graph))
+        write(old, [["A", "Common"], ["B", "Common"]], "OldTag")
+        write(new, [["B", "Common"], ["A", "Common"]], "NewTag")
+        diff = semantic_diff_workspaces(old, new)
+        self.assertEqual(diff["remotes"]["commandChanges"], [])
+        report = format_diff_markdown(diff)
+        self.assertIn("NewTag", report)
+        self.assertIn("OldTag", report)
+        write(new, [["C"], ["B", "Common"]], "NewTag")
+        changes = semantic_diff_workspaces(old, new)["remotes"]["commandChanges"]
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["addedCommands"], ["C"])
+        self.assertEqual(changes[0]["removedCommands"], ["A"])
+
     def test_table_diff_missing_duplicate_and_partial_sources(self):
         from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces, format_diff_markdown
         for side in ("old", "new"):
