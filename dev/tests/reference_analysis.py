@@ -3083,6 +3083,30 @@ return Sched
             if idx._db:
                 idx._db.close()
 
+    def test_search_line_boundaries(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        self.fixture.add("edge", "Edge", "specials", "local a = 1\nprint(a)\nreturn a\n")
+        self.fixture.write().graph()
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                patterns = [r"^print\(a\)$", r"\Aprint\(a\)\Z", r"(?<!\n)print\(a\)(?!\n)"]
+                if sys.version_info >= (3, 11):
+                    patterns.extend([r"print\(a\)(?>\nreturn|)\B", r"print\(a\)(?:\nreturn)?+\B"])
+                for pattern in patterns:
+                    result = _dispatch_tool(idx, "search", {"mode": "text", "query": pattern})
+                    self.assertEqual([(h["line"], h["text"]) for h in result["matches"]],
+                                     [(2, "print(a)")], pattern)
+                self.assertEqual(idx.search_scripts(r"print\(a\)\nreturn")["count"], 0)
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
     def test_search_scripts_sqlite_path_matches_full_graph(self):
         if str(ROOT / "scripts") not in sys.path:
             sys.path.insert(0, str(ROOT / "scripts"))

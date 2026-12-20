@@ -1553,7 +1553,8 @@ class GameRefIndex:
                 continue
             if lit_cs and needle not in text:
                 continue
-            if not rx.search(text):
+            # A regex can match an isolated line and fail on the whole file.
+            if literal and not rx.search(text):
                 continue
             lines = text.splitlines()
             body = lines[self.header_lines:]
