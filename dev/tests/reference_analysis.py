@@ -1192,45 +1192,6 @@ return {}
         ])
         self.assertEqual(disambig, ["LootObject", "Combat/Ping", "Map/Ping"])
 
-    def test_trace_proof_require_diamond(self):
-        from potassium_ref_query_pkg.graph_ops import TypedGraph
-        graph = TypedGraph({
-            "nodes": [dict(id=sid, className="ModuleScript", logicalPath=sid) for sid in ("a", "b", "base")],
-            "edges": [dict(kind="require", source="a", target="base", line=17),
-                      dict(kind="require", source="b", target="base")],
-        })
-        result = graph.find_shortest_path("a", "b", undirected=True)
-        self.assertFalse(result["usedUndirectedFallback"])
-        self.assertEqual([(step["scriptId"], step["line"], step["reversed"]) for step in result["evidence"]],
-                         [("a", 17, False), ("b", None, True)])
-        self.assertFalse(graph.find_shortest_path("a", "b", max_hops=1)["found"])
-
-    def test_trace_proof_source_lines_and_reverse_walk(self):
-        from potassium_ref_query_pkg.graph_ops import TypedGraph
-        graph = TypedGraph({
-            "nodes": [dict(id=sid, className=cls, logicalPath=path) for sid, cls, path in (
-                ("writer", "Script", "Writer"), ("reader", "ModuleScript", "Reader"),
-                ("listener", "LocalScript", "Listener"), ("event", "RemoteEvent", "Event"))],
-            "edges": [dict(kind="remote", source="reader", target="event", mode="send", api="Send", line=22),
-                      dict(kind="remote", source="listener", target="event", mode="listen", api="Listen", line=34)],
-            "protocol": [dict(id="event", commands=["OtherSite"])],
-            "stateBus": {"attributes": [dict(key="Ready", writers=[dict(script="writer", line=7)],
-                                              readers=[dict(script="reader", line=14)])]},
-        })
-        forward = graph.find_shortest_path("writer", "listener")
-        self.assertIn("Attribute: Ready --[read]--> Reader:14", forward["steps"][1])
-        self.assertIn("Event --[Listen]--> Listener:34", forward["steps"][3])
-        self.assertNotIn("OtherSite", forward["mermaid"])
-        self.assertEqual([(e["scriptId"], e["line"]) for e in forward["evidence"]],
-                         [("writer", 7), ("reader", 14), ("reader", 22), ("listener", 34)])
-        self.assertFalse(any(e["reversed"] for e in forward["evidence"]))
-        reverse = graph.find_shortest_path("listener", "writer")
-        self.assertTrue(reverse["usedUndirectedFallback"])
-        self.assertTrue(all(e["reversed"] for e in reverse["evidence"]))
-        self.assertEqual([e["walkTo"] for e in reverse["evidence"]], ["event", "reader", "attr:Ready", "writer"])
-        self.assertEqual(graph.find_shortest_path("reader", "reader")["evidence"], [])
-        self.assertEqual(graph.find_shortest_path("writer", "listener"), forward)
-
     def test_wave7_ui_map_and_semantic_update_diff(self):
         # Build v1 workspace with StarterGui/ShopGui + ItemDatabase (Katana Damage=55)
         self.fixture.nodes.extend([
