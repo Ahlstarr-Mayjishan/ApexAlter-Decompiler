@@ -2077,6 +2077,56 @@ return {}
         self.assertLessEqual(len(gb_md.encode("utf-8")), ref.PAGE_BYTES)
 
 
+    def test_health_separates_disassembly_and_source_literals(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_pkg.semantics import detect_provenance
+        for marker in ("Tovek", "Pass 4 Disassembler", "DECOMPILE FAILED", "Source unavailable in export",
+                       "Decompiled with Potassium", "-- Decompiled with Medal"):
+            self.assertEqual(detect_provenance(f'return "{marker}"', False), "clean-or-studio", marker)
+        self.assertEqual(detect_provenance("--!strict\n-- Decompiled with Tovek.\nreturn 1", False), "tovek")
+        self.assertEqual(detect_provenance("--[[\nDecompiled with Medal\n]]\nreturn 2", False), "medal")
+        self.assertEqual(detect_provenance("return [[\n-- DECOMPILE FAILED\n]]", False), "clean-or-studio")
+        self.fixture.add("missing", "Missing", "root", "return 7", status="failed")
+        self.fixture.add("asm", "Disassembly", "root", "-- [Potassium Bytecode Intelligence Fallback — Pass 4 Disassembler]\n")
+        graph = self.fixture.write().graph()
+        health = graph["decompileHealth"]
+        self.assertEqual(health["sourceCoverage"], 66.7)
+        self.assertEqual(health["decompiledReadability"], 67.5)
+        self.assertEqual(health["averageReadability"], 45.0)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for result in (health, idx.get_decompile_health(), idx.get_game_brain()["decompileHealth"]):
+                    self.assertEqual(result["nonFallbackSourceCount"], 1)
+                    self.assertEqual(result["nonFallbackCoverage"], 33.3)
+                    self.assertEqual(result["nonFallbackReadability"], 100.0)
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+        self.assertIn("1/3", (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8"))
+
+    def test_brain_missing_sqlite_sections_fall_back_to_graph(self):
+        import sqlite3
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.write().graph()
+        expected = GameRefIndex(self.fixture.root, fast=False).get_game_brain()
+        db = sqlite3.connect(self.fixture.root / "_ref/query.sqlite")
+        try:
+            db.execute("DELETE FROM meta WHERE k IN ('protocol', 'hubs', 'flows', 'mechanics', 'stats')")
+            db.commit()
+        finally:
+            db.close()
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            self.assertFalse(idx._full_loaded)
+            self.assertEqual(idx.get_game_brain(), expected)
+            self.assertTrue(idx._full_loaded)
+        finally:
+            if idx._db is not None:
+                idx._db.close()
+
     def test_health_search_beyond_preview(self):
         from potassium_ref_query_pkg.index import GameRefIndex
         from potassium_ref_query_pkg.mcp import _dispatch_tool

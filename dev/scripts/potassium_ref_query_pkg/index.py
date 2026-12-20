@@ -658,10 +658,6 @@ class GameRefIndex:
         self._graph: dict = {}
         self._nodes: dict = {}
         self._scripts: dict = {}
-        self._protocol: list = []
-        self._hubs: list = []
-        self._mechanics: dict = {}
-        self._flows: list = []
         self._module_calls: list = []
         self._remotes: list = []
         self._edges_by_remote = collections.defaultdict(list)
@@ -708,7 +704,9 @@ class GameRefIndex:
                 val = json.loads(row[0])
                 self._meta_cache[key] = val
                 return val
-            return default
+            # Older indexes may omit whole sections still present in graph.json.
+            if key not in {"protocol", "hubs", "mechanics", "flows", "stats"}:
+                return default
         self._ensure_full_graph()
         return self._graph.get(key, default)
 
@@ -720,10 +718,6 @@ class GameRefIndex:
         self.header_lines = int(self._graph.get("headerLines", HEADER_LINES))
         self._nodes = {n["id"]: n for n in self._graph.get("nodes", [])}
         self._scripts = self._graph.get("scripts", {})
-        self._protocol = self._graph.get("protocol", [])
-        self._hubs = self._graph.get("hubs", [])
-        self._mechanics = self._graph.get("mechanics", {})
-        self._flows = self._graph.get("flows", [])
         self._module_calls = self._graph.get("moduleCalls", [])
         self._remotes = self._graph.get("remotes", [])
 
@@ -764,8 +758,7 @@ class GameRefIndex:
 
     @property
     def protocol(self) -> list:
-        self._ensure_full_graph()
-        return self._overlay_apply(self._protocol)
+        return self._overlay_apply(self._meta("protocol", []))
 
     # --- live evidence overlay: observed types recorded after this generation was built, applied at query time ---
     def set_overlay(self, overlay: dict | None) -> None:
@@ -872,18 +865,15 @@ class GameRefIndex:
 
     @property
     def hubs(self) -> list:
-        self._ensure_full_graph()
-        return self._hubs
+        return self._meta("hubs", [])
 
     @property
     def mechanics(self) -> dict:
-        self._ensure_full_graph()
-        return self._mechanics
+        return self._meta("mechanics", {})
 
     @property
     def flows(self) -> list:
-        self._ensure_full_graph()
-        return self._flows
+        return self._meta("flows", [])
 
     @property
     def module_calls(self) -> list:
@@ -1155,6 +1145,9 @@ class GameRefIndex:
             "decompiledReadability": score,
             "sourceCoverage": coverage,
             "missingSourceCount": missing,
+            "nonFallbackSourceCount": health.get("nonFallbackSourceCount"),
+            "nonFallbackCoverage": health.get("nonFallbackCoverage"),
+            "nonFallbackReadability": health.get("nonFallbackReadability"),
             "provenanceCounts": counts,
             "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
             "lowReadabilityCritical": self._critical_total(health),
@@ -1162,7 +1155,7 @@ class GameRefIndex:
 
     def _client_pacing_line(self) -> str | None:
         """One line: how many client remotes the game paces itself (known-safe pace, not the server limit) and the busiest examples."""
-        stats = (self.graph.get("stats") or {}).get("pacing") or {}
+        stats = (self._meta("stats") or {}).get("pacing") or {}
         if not stats.get("pacedRemotes"):
             return None
         rows = [(p, pacing_label(p["clientPacing"])) for p in self.protocol if p.get("clientPacing")]
@@ -1184,7 +1177,7 @@ class GameRefIndex:
         return line
 
     def _overlay_stats(self) -> dict:
-        stats = self.graph.get("stats", {})
+        stats = self._meta("stats", {})
         info = self.overlay_info()
         if info is None or not isinstance(stats, dict):
             return stats
@@ -1230,11 +1223,7 @@ class GameRefIndex:
     def get_remote_protocol(self, query: str = "", limit: int = 10, untyped: bool = False) -> dict:
         limit = max(1, min(int(limit), 100))
         q = query.strip().lower()
-        proto_list = self._meta("protocol", []) or []
-        if proto_list is self._protocol:
-            proto_list = self.protocol_ranked
-        else:
-            proto_list = sorted(self._overlay_apply(proto_list), key=self._protocol_rank)
+        proto_list = self.protocol_ranked
         live_any = has_live_evidence(proto_list) or (self._overlay is not None and bool(self._overlay.get("shapes") or self._overlay.get("listeners")))
         hits = []
         for p in proto_list:

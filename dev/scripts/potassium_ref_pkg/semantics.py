@@ -175,7 +175,24 @@ _TAG_ROLE = {
 def detect_provenance(text: str, missing: bool) -> str:
     if missing:
         return "missing-source"
-    head = text[:600]
+    # Only leading Luau comments carry provenance. Strings may quote exporter diagnostics.
+    prefix = text[:600].lstrip("\ufeff")
+    pos = 0
+    while pos < len(prefix):
+        if prefix[pos].isspace():
+            pos += 1
+            continue
+        if not prefix.startswith("--", pos):
+            break
+        block = re.match(r"\[(=*)\[", prefix[pos + 2:])
+        if block:
+            closing = "]" + block[1] + "]"
+            end = prefix.find(closing, pos + 2 + block.end())
+            pos = len(prefix) if end < 0 else end + len(closing)
+        else:
+            end = prefix.find("\n", pos)
+            pos = len(prefix) if end < 0 else end + 1
+    head = prefix[:pos]
     if "Pass 4 Disassembler" in head or "Potassium Bytecode Intelligence Fallback" in head:
         return "pass4-bytecode-disasm"
     if "Decompiled with Tovek" in head or "Tovek" in head:
@@ -374,6 +391,7 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
     total_anon = 0
     score_sum = 0
     scored_files = 0
+    non_fallback_score = 0
     src_score_sum = 0
     src_files = 0
     low_readability = []
@@ -401,6 +419,9 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         if h["provenance"] != "missing-source":
             src_score_sum += h["readabilityScore"]
             src_files += 1
+
+        if h["provenance"] not in {"missing-source", "pass4-bytecode-disasm"}:
+            non_fallback_score += h["readabilityScore"]
 
         rank_idx, pr_score, in_deg = hub_rank.get(node.id, (9999, 0.0, 0))
         if h["provenance"] in {"missing-source", "pass4-bytecode-disasm"}:
@@ -574,6 +595,7 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         "attributes": finalize_bus(attr_bus, include_owner=True),
         "tags": finalize_bus(tag_bus, include_owner=False),
     }
+    non_fallback = scored_files - len(missing_or_fallback)
     decompile_health = {
         "uniqueScripts": scored_files,
         "provenanceCounts": dict(sorted(provenance_counts.items())),
@@ -581,6 +603,9 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         "decompiledReadability": round(src_score_sum / src_files, 1) if src_files else 0.0,
         "sourceCoverage": round(100 * src_files / scored_files, 1) if scored_files else 0.0,
         "missingSourceCount": scored_files - src_files,
+        "nonFallbackSourceCount": non_fallback,
+        "nonFallbackCoverage": round(100 * non_fallback / scored_files, 1) if scored_files else None,
+        "nonFallbackReadability": round(non_fallback_score / non_fallback, 1) if non_fallback else None,
         "totalAnonLocals": total_anon,
         "missingOrFallbackCount": len(missing_or_fallback),
         "missingOrFallback": missing_or_fallback[:60],
