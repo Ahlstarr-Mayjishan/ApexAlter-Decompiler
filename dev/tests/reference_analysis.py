@@ -3083,6 +3083,47 @@ return Sched
             if idx._db:
                 idx._db.close()
 
+    def _replace_same_size_graph(self):
+        path = self.fixture.root / "_ref/graph.json"
+        stamp = path.stat().st_mtime_ns
+        original = path.read_bytes()
+        changed = original.replace(b"AlphaWidget", b"BravoWidget")
+        self.assertNotEqual(original, changed)
+        self.assertEqual(len(original), len(changed))
+        tmp = path.with_suffix(".next")
+        tmp.write_bytes(changed)
+        os.utime(tmp, ns=(stamp, stamp))
+        os.replace(tmp, path)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+
+    def test_index_freshness_stale_same_size_sqlite(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        self._replace_same_size_graph()
+        index = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            self.assertIn("BravoWidget", index._node_lookup("widget")["logicalPath"])
+            self.assertTrue(index._full_loaded)
+        finally:
+            if index._db is not None:
+                index._db.close()
+
+    def test_index_freshness_atomic_replacement_with_preserved_timestamp(self):
+        from potassium_ref_query_pkg.mcp import _IndexHolder
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        holder = _IndexHolder(self.fixture.root)
+        try:
+            self.assertFalse(holder.get()._full_loaded)
+            self.assertTrue(holder._prewarm_once())
+            self._replace_same_size_graph()
+            self.assertIn("BravoWidget", holder.get()._node_lookup("widget")["logicalPath"])
+            holder.get()
+            self.assertEqual(holder.reloads, 1)
+        finally:
+            holder.close()
+
     def test_search_scripts_sqlite_path_matches_full_graph(self):
         if str(ROOT / "scripts") not in sys.path:
             sys.path.insert(0, str(ROOT / "scripts"))

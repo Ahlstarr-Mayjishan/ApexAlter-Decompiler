@@ -893,7 +893,8 @@ def _stat_sig(path: Path):
         st = os.stat(path)
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size)
+    # Atomic replacement may preserve both timestamp and size.
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def _ref_dir_of(active: Path) -> Path:
