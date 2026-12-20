@@ -34,7 +34,8 @@ class TypedGraph:
 
     def __init__(self, graph: dict):
         self.graph = graph
-        self.clone_set = set((graph.get("dedup") or {}).get("canonicalMap", {}).keys())
+        self.clone_map = (graph.get("dedup") or {}).get("canonicalMap") or {}
+        self.clone_set = self.clone_map.keys()
         self.nodes_raw = {n["id"]: n for n in graph.get("nodes", [])}
         self.health_map = (graph.get("decompileHealth") or {}).get("perScript") or {}
 
@@ -45,6 +46,16 @@ class TypedGraph:
         self.in_edges: dict[str, list[dict]] = defaultdict(list)
 
         self._build()
+        # Keep exact clone paths out of fuzzy matching, including stale aliases.
+        self.clone_paths = defaultdict(set)
+        for copy, owner in self.clone_map.items():
+            path = self.nodes_raw.get(copy, {}).get("logicalPath")
+            if path:
+                self.clone_paths[path.lower()].add(owner)
+        # A different script can share a clone path. Preserve direct lookup in that case.
+        if self.clone_paths:
+            for node in self.vnodes.values():
+                self.clone_paths.pop(node["fullPath"].lower(), None)
 
     def _is_library(self, node_id: str) -> bool:
         h = self.health_map.get(node_id)
@@ -158,8 +169,14 @@ class TypedGraph:
         q = query.strip().lower()
         if not q:
             return []
-        if query in self.vnodes:
-            return [query]
+        key = query.strip()
+        if key in self.vnodes:
+            return [key]
+        if key in self.clone_map:
+            owner = self.clone_map[key]
+            return [owner] if owner in self.vnodes else []
+        if q in self.clone_paths:
+            return sorted(n for n in self.clone_paths[q] if n in self.vnodes)[:limit]
         scored = []
         for nid, info in self.vnodes.items():
             fp = info["fullPath"].lower()

@@ -1126,6 +1126,27 @@ return {}
         ])
         self.assertEqual(disambig, ["LootObject", "Combat/Ping", "Map/Ping"])
 
+    def test_trace_exact_clone_alias_precedes_fuzzy_neighbors(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        graph = TypedGraph({
+            "nodes": [dict(id=sid, className="ModuleScript", logicalPath="Modules/Copy" + sid)
+                      for sid in ("1", "222", "2220", "333", "3330", "end")],
+            "dedup": {"canonicalMap": {"222": "1", "333": "missing"}},
+            "edges": [dict(kind="require", source="1", target="end", line=9)],
+        })
+        for query in (" 222 ", "modules/copy222"):
+            self.assertEqual(graph.resolve_seeds(query), ["1"])
+            path = graph.find_shortest_path(query, "end")
+            self.assertEqual(path["source"], "Modules/Copy1")
+            self.assertEqual(path["evidence"][0]["scriptId"], "1")
+        for query in ("333", "Modules/Copy333"):
+            self.assertEqual(graph.resolve_seeds(query), [])
+        self.assertEqual(graph.resolve_seeds("2220"), ["2220"])
+        graph.graph["nodes"].append(dict(id="distinct", className="ModuleScript", logicalPath="Modules/Copy222"))
+        collision = TypedGraph(graph.graph)
+        self.assertEqual(collision.resolve_seeds("Modules/Copy222")[0], "distinct")
+        self.assertEqual(collision.resolve_seeds("222"), ["1"])
+
     def test_trace_proof_require_diamond(self):
         from potassium_ref_query_pkg.graph_ops import TypedGraph
         graph = TypedGraph({
