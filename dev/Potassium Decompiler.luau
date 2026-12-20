@@ -2163,11 +2163,13 @@ local function collect(outputDirectory)
 		end
 		local parseOk, parseError
 		if source then
-			if method == "decompiled" then
-				-- fresh and reused decompiler output only; readable and cached sources are already final
+			if method == "decompiled" or (method == "cached" and originalMethod == "decompiled") then
+				-- decompiler output, including hash-cache clones (hashCache stores the unfixed text)
 				local fixes
 				source, fixes = fixFunctionTypeAnnotations(source)
-				stats.typeAnnotationFixes += fixes
+				if method ~= "cached" then
+					stats.typeAnnotationFixes += fixes
+				end
 			end
 			source = privacySource(source)
 			if method == "decompiled" and not node.reused then
