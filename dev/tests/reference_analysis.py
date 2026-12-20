@@ -941,6 +941,39 @@ return {}
         self.assertEqual(mapping["tool_copy"], "tool")
         self.assertNotIn("variant", mapping)
 
+    def test_symbol_search_groups_shared_definitions_but_keeps_call_sites(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        source = "local M = {}\nfunction M.DoSwing() return 1 end\nreturn M\n"
+        caller = "local M = require(script.Parent.SwingMod)\nM.DoSwing()\nreturn {}\n"
+        for sid, parent in (("copy", "world"), ("template", "specials")):
+            self.fixture.add(sid, "SwingMod", parent, source)
+            self.fixture.add(sid + "_caller", "Caller", parent, caller)
+            self.fixture.add(sid + "_barrel", "Barrel", parent, "return require(script.Parent.LocalImpl)")
+            self.fixture.add(sid + "_impl", "LocalImpl", parent, source.replace("DoSwing", "Local_" + sid))
+        self.fixture.add("variant", "Other", "world", source.replace("return 1", "return 2"))
+        nodes = {n["id"]: n for n in self.fixture.write().graph()["nodes"]}
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                result = _dispatch_tool(idx, "search", {"mode": "symbol", "query": "DoSwing", "limit": 2})
+                for sid in ("copy", "template"):
+                    forwarded = idx.find_symbol("Local_" + sid)["exports"]
+                    self.assertCountEqual([e["module"] for e in forwarded],
+                                          [nodes[sid + suffix]["logicalPath"] for suffix in ("_impl", "_barrel")])
+                self.assertCountEqual([e["module"] for e in result["exports"]],
+                                      [nodes[sid]["logicalPath"] for sid in ("template", "variant")])
+                self.assertCountEqual([e.get("runtimeClones", 0) for e in result["exports"]], [1, 0])
+                self.assertCountEqual([(c["caller"], c["targetModule"]) for c in result["calls"]],
+                                      [(nodes[sid + "_caller"]["logicalPath"], nodes[sid]["logicalPath"])
+                                       for sid in ("copy", "template")])
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
     def test_clone_schema_preserves_query_by_copy(self):
         from potassium_ref_query_pkg.index import GameRefIndex
         self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))

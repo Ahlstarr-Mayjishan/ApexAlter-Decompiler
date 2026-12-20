@@ -1401,6 +1401,13 @@ class GameRefIndex:
             for fn in an.get("exports", []):
                 if q in fn["name"].lower():
                     nd = self.nodes.get(sid, {})
+                    # Relative re-exports and call sites still resolve per instance.
+                    owner = nd.get("runtimeCloneOf")
+                    forwarded = an.get("exportsStatus") == "re-export"
+                    if (owner and not forwarded and owner in self.scripts
+                            and self.scripts[owner].get("exportsStatus") != "re-export"
+                            and nd.get("readableFile") and self.nodes.get(owner, {}).get("readableFile") == nd["readableFile"]):
+                        break
                     exports.append({
                         "module": nd.get("logicalPath", sid),
                         "readableFile": nd.get("readableFile"),
@@ -1408,6 +1415,8 @@ class GameRefIndex:
                         "line": fn["line"],
                         "method": fn.get("method", False),
                     })
+                    if not forwarded and nd.get("runtimeClones"):
+                        exports[-1]["runtimeClones"] = nd["runtimeClones"]
                     if len(exports) >= limit:
                         break
             if len(exports) >= limit:
