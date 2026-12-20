@@ -2028,6 +2028,35 @@ def write_best(
         current = _scored_content(bc_path.read_bytes(), src, candidates, (merged or {}).get(n))
         if entry.get("scoredContent") != current:
             raise ValueError("Scored content changed")
+    # Copy into a private sibling first. A file may change after preflight, so
+    # verify the staged bytes before publishing any part of the export.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".roundtrip-stage-", dir=out.parent) as tmp:
+        stage = Path(tmp) / "export"
+        changed = _stage_best(root, records, by_index, alt_dirs, stage, merged)
+        if not out.exists():
+            stage.rename(out)
+        else:
+            if any(out.iterdir()):
+                raise ValueError("Output changed during export")
+            # Preserve an existing empty directory. Publish the manifest last.
+            for child in sorted(stage.iterdir(), key=lambda p: p.name == "manifest.partial.jsonl"):
+                child.rename(out / child.name)
+        return changed
+
+
+def _stage_best(root, records, by_index, alt_dirs, out, merged):
+    verified = {}
+
+    def verify(path, expected):
+        if path not in verified:
+            if not path.is_file():
+                raise ValueError("Scored content changed during copy")
+            with path.open("rb") as source:
+                verified[path] = hashlib.file_digest(source, "sha256").hexdigest()
+        if verified[path] != expected:
+            raise ValueError("Scored content changed during copy")
+
     reserved = {Path(r[k]) for r in records for k in ("sourceFile", "bytecodeFile") if isinstance(r.get(k), str)}
     suffixes = Counter()
 
@@ -2056,6 +2085,13 @@ def write_best(
                 if not dst.exists():
                     shutil.copy2(src, dst)
         entry = by_index.get(n)
+        if entry:
+            evidence = entry["scoredContent"]
+            verify(out / rec["bytecodeFile"], evidence["bytecode"])
+            if evidence["primary"]:
+                verify(out / rec["sourceFile"], evidence["candidates"][0][1])
+            elif _inside(out, rec.get("sourceFile")) is not None:
+                raise ValueError("Scored content changed during copy")
         winner = entry and entry["best"]
         if winner:
             matches = [c for c in entry["candidates"] if c["candidate"] == winner]
@@ -2067,6 +2103,7 @@ def write_best(
             rel = allocate_source("merged", f"{n}-{stem}")
             (out / rel).parent.mkdir(parents=True, exist_ok=True)
             (out / rel).write_bytes(merged_source)
+            verify(out / rel, evidence["merged"])
             rec["sourceFile"] = rel
             rec["status"] = "decompiled"
             rec["decompiler"] = "merged:" + "+".join([entry["merged"]["base"], *sorted(entry["merged"]["swapped"])])
@@ -2079,11 +2116,14 @@ def write_best(
                     rel = allocate_source(winner, stem)
                     (out / rel).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(alt, out / rel)
+                    verify(out / rel, dict(evidence["candidates"])[winner])
                     rec["sourceFile"] = rel
                     rec["status"] = "decompiled"
                     rec["decompiler"] = winner
                     changed += 1
                     break
+            else:
+                raise ValueError("Scored content changed during copy")
         lines.append(json.dumps(rec, ensure_ascii=False))
     (out / "manifest.partial.jsonl").write_text("\n".join(lines) + "\n", "utf-8")
     return changed

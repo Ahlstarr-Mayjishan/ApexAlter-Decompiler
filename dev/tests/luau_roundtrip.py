@@ -615,6 +615,29 @@ class ExportFolder(unittest.TestCase):
             rt.write_best(self.export, report, alts, self.tmp / "injected", {0: b"return 3"})
         self.assertEqual(rt.write_best(self.export, report, alts, self.tmp / "clean", merged), 1)
 
+    def test_write_best_rejects_changes_during_copy(self):
+        from unittest.mock import patch
+        alts = [("tovek", self.alt)]
+        report, merged = rt.score_export(self.export, Path("stub"), alts)
+        copy = shutil.copy2
+        for i, target in enumerate((self.export / "bytecode/abc.bin", self.export / "sources/abc.luau",
+                                    self.alt / "abc.luau")):
+            original = target.read_bytes()
+            out = self.tmp / f"race-{i}"
+            if i == 1:
+                out.mkdir()
+            def change_after_preflight(src, dst):
+                if Path(src).name == "manifest.json":
+                    target.write_bytes(b"changed")
+                return copy(src, dst)
+            with self.subTest(i=i), patch.object(rt.shutil, "copy2", change_after_preflight):
+                with self.assertRaisesRegex(ValueError, "content changed"):
+                    rt.write_best(self.export, report, alts, out, merged)
+                self.assertFalse(out.exists() and any(out.iterdir()))
+            target.write_bytes(original)
+        self.assertFalse(list(self.tmp.glob(".roundtrip-stage-*")))
+        self.assertEqual(rt.write_best(self.export, report, alts, out, merged), 1)
+
     def test_write_best_rejects_identity_drift_and_duplicate_positions(self):
         path = self.export / "manifest.partial.jsonl"
         rec = {**rt._read_manifest(self.export)[0], "liveId": 7, "rev": 2, "index": 1, "pathSegments": ["A"]}
