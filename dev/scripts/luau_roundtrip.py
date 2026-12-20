@@ -1532,6 +1532,8 @@ def _read_manifest(root: Path) -> list[dict]:
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(rec, dict):
+            continue
         # Native siblings can share a display path. Live updates keep their ID
         # across renames, and an older revision must not replace a newer one.
         if rec.get("liveId") is not None:
@@ -1622,6 +1624,12 @@ def _script_entry(result: dict, texts: bool = False) -> tuple[dict, bytes | None
     return entry, source
 
 
+def _manifest_identity(rec: dict) -> str:
+    # Bind a score to its revision and sibling without copying path segments into reports.
+    identity = [rec.get(k) for k in ("liveId", "rev", "index", "pathSegments")]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("ascii")).hexdigest()
+
+
 def score_export(
     root: Path, compiler: Path, alts: list[tuple[str, Path]], progress=None, merge: bool = False
 ) -> tuple[dict, dict[int, bytes]]:
@@ -1649,7 +1657,8 @@ def score_export(
             continue
         result = pick(orig, compiler, candidates, merge=merge)
         entry, merged_source = _script_entry(result)
-        entry = {"manifestIndex": n, "robloxPath": rec.get("robloxPath"), "bytecodeFile": rec.get("bytecodeFile"),
+        entry = {"manifestIndex": n, "manifestIdentity": _manifest_identity(rec),
+                 "robloxPath": rec.get("robloxPath"), "bytecodeFile": rec.get("bytecodeFile"),
                  "sourceFile": rec.get("sourceFile"), **entry}  # fmt: skip
         if merged_source is not None:
             merged_sources[n] = merged_source
@@ -1731,9 +1740,13 @@ def write_best(
         raise SystemExit(f"{out} is not empty")
     alt_dirs = dict(alts)
     records = _read_manifest(root)
-    by_index = {s["manifestIndex"]: s for s in report["scripts"]}
-    for n, entry in by_index.items():
-        if not 0 <= n < len(records) or any(
+    by_index = {}
+    for entry in report["scripts"]:
+        n = entry.get("manifestIndex")
+        if type(n) is not int or not 0 <= n < len(records) or n in by_index:
+            raise ValueError("Invalid or duplicate manifest position")
+        by_index[n] = entry
+        if entry.get("manifestIdentity") != _manifest_identity(records[n]) or any(
             entry.get(k) != records[n].get(k) for k in ("robloxPath", "bytecodeFile", "sourceFile")
         ):
             raise ValueError("Manifest changed after scoring")

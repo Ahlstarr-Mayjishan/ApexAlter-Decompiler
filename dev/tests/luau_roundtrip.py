@@ -508,13 +508,30 @@ class ExportFolder(unittest.TestCase):
             rt.write_best(self.export, report, [], self.tmp / "stale", merged)
         self.assertFalse((self.tmp / "stale").exists())
 
+    def test_write_best_rejects_identity_drift_and_duplicate_positions(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = {**rt._read_manifest(self.export)[0], "liveId": 7, "rev": 2, "index": 1, "pathSegments": ["A"]}
+        path.write_text(json.dumps(rec), "utf-8")
+        report, _ = rt.score_export(self.export, Path("stub"), [])
+        out = self.tmp / "stale"
+        for field, value in (("rev", 3), ("liveId", 8), ("index", 2), ("pathSegments", ["B"])):
+            path.write_text(json.dumps({**rec, field: value}), "utf-8")
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                rt.write_best(self.export, report, [], out)
+        path.write_text(json.dumps(rec), "utf-8")
+        for pos in (0, False, None, "0"):
+            extra = {**report["scripts"][0], "manifestIndex": pos}
+            with self.subTest(pos=pos), self.assertRaises(ValueError):
+                rt.write_best(self.export, {"scripts": [*report["scripts"], extra]}, [], out)
+        self.assertFalse(out.exists())
+
     def test_manifest_live_revisions_and_legacy_resume(self):
         path = self.export / "manifest.partial.jsonl"
         rec = json.loads(path.read_text("utf-8").splitlines()[0])
         latest = {**rec, "liveId": 1, "rev": 2}
         other = {**rec, "liveId": 2, "rev": 1}
         records = [latest, other, {**latest, "rev": 1, "robloxPath": "Old"}, rec, {**rec, "status": "failed"}]
-        path.write_text("".join(json.dumps(r) + "\n" for r in records), "utf-8")
+        path.write_text("null\n[]\n" + "".join(json.dumps(r) + "\n" for r in records), "utf-8")
         self.assertEqual(rt._read_manifest(self.export), [latest, other, records[-1]])
 
     def test_failed_alternative_never_promoted(self):
