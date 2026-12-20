@@ -89,6 +89,9 @@ The exporter (`-- PRIVACY-BEGIN` block) and the analyzer (`potassium_ref_pkg/pri
 - A name directly after an unescaped backslash in source.
 - DisplayNames on the stoplist (Luau keywords, Roblox globals and services, common words, under 3 characters) are not scrubbed in text; they still rename the Player object and its character. The stoplist exists in both halves, and `test_display_stoplist_matches_the_exporter` keeps them equal.
 - Unknown digit runs (not a known UserId, not under an id-holder key or player-action prefix) are kept.
+- Luau does not NFKC-normalize, so a name spelled with combining marks (e.g. `"\u{43}a\u{300}fe"` for `Càfe`) is masked in Python but not in Luau.
+- Python `\d` matches Unicode digits, so fullwidth `３２１` is over-masked in Python and kept in Luau (the safe direction).
+- Python NFKC reordering is near-quadratic on adversarial literals with thousands of combining marks (measured 0.018 / 0.066 / 0.252 s at n = 2k / 4k / 8k); Luau sorts matches and literals in O(N log N).
 
 ## Planned waves (after Wave 19)
 

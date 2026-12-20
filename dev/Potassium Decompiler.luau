@@ -447,6 +447,93 @@ local function knownUserIdDigits(digits)
 	end
 	return knownUserId(tonumber(digits))
 end
+-- End (exclusive) of the whitespace run starting at `pos`; `pos` itself when there is none. The class is Python's `\s` on
+-- a decoded value: ASCII space, \t \n \r \f \v, 0x1C-0x1F, and as UTF-8 U+0085, U+00A0, U+1680, U+2000-200A, U+2028,
+-- U+2029, U+202F, U+205F, U+3000. One pass, so a long run costs its length once.
+local function gapEnd(text, pos)
+	while true do
+		local b = text:byte(pos)
+		if b == nil then
+			return pos
+		elseif b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31) then
+			pos += 1
+		elseif b == 0xC2 then
+			local c = text:byte(pos + 1)
+			if c ~= 0x85 and c ~= 0xA0 then
+				return pos
+			end
+			pos += 2
+		elseif b == 0xE1 then
+			if text:byte(pos + 1) ~= 0x9A or text:byte(pos + 2) ~= 0x80 then
+				return pos
+			end
+			pos += 3
+		elseif b == 0xE2 then
+			local c, d = text:byte(pos + 1), text:byte(pos + 2)
+			if c == 0x80 and d ~= nil and ((d >= 0x80 and d <= 0x8A) or d == 0xA8 or d == 0xA9 or d == 0xAF) then
+				pos += 3
+			elseif c == 0x81 and d == 0x9F then
+				pos += 3
+			else
+				return pos
+			end
+		elseif b == 0xE3 then
+			if text:byte(pos + 1) ~= 0x80 or text:byte(pos + 2) ~= 0x80 then
+				return pos
+			end
+			pos += 3
+		else
+			return pos
+		end
+	end
+end
+-- Words of a lowered identity (split on the whitespace class above).
+local function identityWords(key)
+	local words, pos, size = {}, 1, #key
+	while pos <= size do
+		local after = gapEnd(key, pos)
+		if after > pos then
+			pos = after
+		else
+			local stop = pos
+			while stop <= size and gapEnd(key, stop) == stop do
+				stop += 1
+			end
+			table.insert(words, key:sub(pos, stop - 1))
+			pos = stop
+		end
+	end
+	return words
+end
+-- First match of identity `m` in `lowered` at or after `pos`, as first, last. Words of a multi-word name are separated by
+-- one or more whitespace characters (Python: `\s+` between the words); a one-word name is a plain find.
+local function findIdentity(lowered, m, pos)
+	local words = m.words
+	if #words <= 1 then
+		return lowered:find(m.text, pos, true)
+	end
+	local first = words[1]
+	while true do
+		local i, j = lowered:find(first, pos, true)
+		if i == nil then
+			return nil
+		end
+		local at, ok = j + 1, true
+		for w = 2, #words do
+			local after = gapEnd(lowered, at)
+			local word = words[w]
+			if after == at or lowered:sub(after, after + #word - 1) ~= word then
+				ok = false
+				break
+			end
+			at = after + #word
+		end
+		if ok then
+			return i, at - 1
+		end
+		pos = i + 1
+	end
+end
 -- Matcher over lowered identities, longest first; rebuilt only when the identity set changes.
 local function privacyMatcher()
 	if privacy.matcher ~= nil and privacy.matcherVersion == privacy.version then
@@ -456,6 +543,7 @@ local function privacyMatcher()
 	for _, candidate in ipairs(privacy.nameList) do
 		table.insert(list, {
 			text = candidate,
+			words = identityWords(candidate),
 			short = #candidate < 3,
 			isLocal = privacy.labels[candidate] == "<LocalPlayer>",
 			isUser = privacy.entries[candidate].isUser,
@@ -587,6 +675,10 @@ local function userIdRunBounded(text, i, j, inSource)
 	if inSource and text:sub(i - 3, i - 1) == "\\u{" and backslashRun(text, i - 3) % 2 == 1 then
 		return false
 	end
+	-- escape \x..
+	if inSource and text:sub(i - 2, i - 1) == "\\x" and backslashRun(text, i - 2) % 2 == 1 then
+		return false
+	end
 	-- hex / binary literal: 0x or 0b followed by hex digits and underscores
 	local h = i - 1
 	local steps = 0
@@ -611,7 +703,7 @@ local function privacyScrub(text, labelLocal, labelOther, labelId, usersOnly, in
 		for _, m in ipairs(matcher) do
 			local pos, cursor, out = 1, 1, nil
 			while true and (m.isUser or not usersOnly) do
-				local i, j = lowered:find(m.text, pos, true)
+				local i, j = findIdentity(lowered, m, pos)
 				if not i then
 					break
 				end
@@ -776,13 +868,61 @@ local function longBracketLevel(text, pos)
 	end
 	return #eq
 end
--- Collects the literal ranges (string contents and comments) of Luau source; code is never in a range.
-local function scanLiterals(text, pos, inInterp, ranges, depth)
-	local braceDepth = 0
+-- Collects the literal ranges (string contents and comments) of Luau source; code is never in a range. One linear pass
+-- with an explicit stack (no recursion, so interpolation depth is unbounded). A range is { first, last, escapes }.
+-- A short string or `--` comment ends at CR or LF; `\z` skips the whitespace after it; unterminated literals run to the end.
+local function scanLiterals(text, ranges)
+	local size = #text
+	local pos, k = 1, 1
+	local stack = {} -- open backtick literals: { segmentStart, braceDepthOfTheCurrent{...} }
+	local inText = false
 	while true do
+		if inText then
+			local e = text:find("[\\`{]", k)
+			if e == nil then
+				local frame = stack[#stack]
+				table.insert(ranges, { frame[1], size, true })
+				return
+			end
+			local ch = text:sub(e, e)
+			if ch == "\\" then
+				-- a whole escape is one unit, so `\u{41}` never opens an interpolation
+				local kind = text:sub(e + 1, e + 1)
+				if kind == "" then
+					k = e + 1
+				elseif kind == "z" then
+					k = text:find("[^ \t\r\n\f\v]", e + 2) or size + 1
+				elseif kind == "x" then
+					k = e + 2 + (if text:match("^%x%x", e + 2) then 2 else 0)
+				elseif kind:match("^%d$") then
+					k = e + 1 + #text:match("^%d%d?%d?", e + 1)
+				elseif kind == "u" and text:sub(e + 2, e + 2) == "{" then
+					k = e + 3 + #text:match("^%x*", e + 3)
+					if text:sub(k, k) == "}" then
+						k += 1
+					end
+				elseif kind == "\r" and text:sub(e + 2, e + 2) == "\n" then
+					k = e + 3
+				else
+					k = e + 2
+				end
+			elseif ch == "`" then
+				local frame = table.remove(stack)
+				table.insert(ranges, { frame[1], e - 1, true })
+				inText = false
+				pos = e + 1
+			else
+				local frame = stack[#stack]
+				table.insert(ranges, { frame[1], e - 1, true })
+				frame[2] = 0
+				inText = false
+				pos = e + 1
+			end
+			continue
+		end
 		local i = text:find("[%-\"'`%[{}]", pos)
 		if i == nil then
-			return #text + 1
+			return
 		end
 		local c = text:sub(i, i)
 		if c == "-" then
@@ -791,26 +931,32 @@ local function scanLiterals(text, pos, inInterp, ranges, depth)
 				if level ~= nil then
 					local startContent = i + 2 + level + 2
 					local closeStart, closeEnd = text:find("]" .. string.rep("=", level) .. "]", startContent, true)
-					table.insert(ranges, { startContent, if closeStart then closeStart - 1 else #text })
-					pos = if closeEnd then closeEnd + 1 else #text + 1
+					table.insert(ranges, { startContent, if closeStart then closeStart - 1 else size })
+					pos = if closeEnd then closeEnd + 1 else size + 1
 				else
-					local newline = text:find("\n", i + 2, true)
-					table.insert(ranges, { i + 2, if newline then newline - 1 else #text })
-					pos = if newline then newline + 1 else #text + 1
+					local newline = text:find("[\r\n]", i + 2)
+					table.insert(ranges, { i + 2, if newline then newline - 1 else size })
+					pos = if newline then newline + 1 else size + 1
 				end
 			else
 				pos = i + 1
 			end
 		elseif c == '"' or c == "'" then
-			local k, stop = i + 1, nil
+			local j, stop = i + 1, nil
 			while true do
-				local e = text:find("[\\\n" .. c .. "]", k)
+				local e = text:find("[\\\r\n" .. c .. "]", j)
 				if e == nil then
-					stop = #text + 1
+					stop = size + 1
 					break
 				end
 				if text:sub(e, e) == "\\" then
-					k = e + 2
+					if text:sub(e + 1, e + 1) == "z" then
+						-- `\z` skips all following whitespace, newlines included
+						j = text:find("[^ \t\r\n\f\v]", e + 2) or size + 1
+					else
+						-- a backslash plus CR, LF or CRLF is one escaped newline and stays inside the literal
+						j = if text:sub(e + 1, e + 2) == "\r\n" then e + 3 else e + 2
+					end
 				else
 					stop = e
 					break
@@ -823,56 +969,201 @@ local function scanLiterals(text, pos, inInterp, ranges, depth)
 			if level ~= nil then
 				local startContent = i + level + 2
 				local closeStart, closeEnd = text:find("]" .. string.rep("=", level) .. "]", startContent, true)
-				table.insert(ranges, { startContent, if closeStart then closeStart - 1 else #text })
-				pos = if closeEnd then closeEnd + 1 else #text + 1
+				table.insert(ranges, { startContent, if closeStart then closeStart - 1 else size })
+				pos = if closeEnd then closeEnd + 1 else size + 1
 			else
 				pos = i + 1
 			end
 		elseif c == "`" then
-			local k, segStart = i + 1, i + 1
-			pos = #text + 1
-			while true do
-				local e = text:find("[\\`{]", k)
-				if e == nil then
-					table.insert(ranges, { segStart, #text, true })
-					break
-				end
-				local ch = text:sub(e, e)
-				if ch == "\\" then
-					k = e + 2
-				elseif ch == "`" then
-					table.insert(ranges, { segStart, e - 1, true })
-					pos = e + 1
-					break
-				elseif depth >= 12 then
-					table.insert(ranges, { segStart, #text, true })
-					break
-				else
-					table.insert(ranges, { segStart, e - 1, true })
-					k = scanLiterals(text, e + 1, true, ranges, depth + 1)
-					segStart = k
-				end
-			end
+			table.insert(stack, { i + 1, 0 })
+			inText = true
+			k = i + 1
 		elseif c == "{" then
-			if inInterp then
-				braceDepth += 1
+			if #stack > 0 then
+				stack[#stack][2] += 1
 			end
 			pos = i + 1
 		else
-			if inInterp then
-				if braceDepth == 0 then
-					return i + 1
+			if #stack > 0 then
+				local frame = stack[#stack]
+				if frame[2] == 0 then
+					-- the interpolation ends: backtick text resumes
+					frame[1] = i + 1
+					k = i + 1
+					inText = true
+				else
+					frame[2] -= 1
 				end
-				braceDepth -= 1
 			end
 			pos = i + 1
 		end
 	end
 end
+-- Escaped string literals (mirror of `_scrub_escaped_literal` in privacy.py): the body is decoded to its runtime value, every
+-- decoded byte remembers the source span it came from, identities are matched in the VALUE (as UTF-8 bytes; escape bytes
+-- that are not valid UTF-8 never match) with the plain-text boundary rules, and each match replaces the whole source span of its bytes with the label. Other escapes stay byte-for-byte.
+local simpleEscapes = { n = "\n", t = "\t", r = "\r", a = "\a", b = "\b", f = "\f", v = "\v" }
+local NO_CHAR = "\255" -- an invalid escape decodes to a byte that is never valid UTF-8; raw escape bytes stay bytes
+local function decodeLiteral(src)
+	local parts, lo, hi, n = {}, {}, {}, 0
+	local size, pos, count = #src, 1, 0
+	while pos <= size do
+		local e = src:find("\\", pos, true)
+		local stop = if e then e - 1 else size
+		if stop >= pos then
+			table.insert(parts, src:sub(pos, stop))
+			for k = pos, stop do
+				n += 1
+				lo[n], hi[n] = k, k
+			end
+		end
+		if e == nil then
+			break
+		end
+		count += 1
+		if count % 256 == 0 then
+			privacyMaybeYield()
+		end
+		local kind = src:sub(e + 1, e + 1)
+		local last, value = e + 1, NO_CHAR -- last byte of the escape, decoded bytes (nil: none)
+		if kind == "" then
+			last = e
+		elseif kind == "z" then
+			last = (src:find("[^ \t\r\n\f\v]", e + 2) or size + 1) - 1
+			value = nil
+		elseif kind == "x" then
+			local hex = src:match("^%x%x", e + 2)
+			if hex ~= nil then
+				last = e + 3
+				value = string.char(tonumber(hex, 16))
+			end
+		elseif kind:match("^%d$") then
+			local digits = src:match("^%d%d?%d?", e + 1)
+			last = e + #digits
+			local code = tonumber(digits)
+			if code < 256 then
+				value = string.char(code)
+			end
+		elseif kind == "u" and src:sub(e + 2, e + 2) == "{" then
+			local digits = src:match("^%x*", e + 3)
+			last = e + 2 + #digits
+			if src:sub(last + 1, last + 1) == "}" then
+				last += 1
+			end
+			local code = if #digits > 0 then tonumber(digits, 16) else -1
+			if code >= 0 and code <= 0x10FFFF and not (code >= 0xD800 and code <= 0xDFFF) then
+				value = utf8.char(code)
+			end
+		elseif kind == "\r" then
+			value = "\n"
+			if src:sub(e + 2, e + 2) == "\n" then
+				last = e + 2
+			end
+		else
+			value = simpleEscapes[kind] or kind
+		end
+		if value ~= nil then
+			table.insert(parts, value)
+			for _ = 1, #value do
+				n += 1
+				lo[n], hi[n] = e, last
+			end
+		end
+		pos = last + 1
+	end
+	return table.concat(parts), lo, hi
+end
+-- `text` with every { first, last } span overwritten by `fill` bytes (same length, so offsets are kept).
+local function blankSpans(text, spans, fill)
+	table.sort(spans, function(a, b)
+		return a[1] < b[1]
+	end)
+	local out, cursor = {}, 1
+	for _, span in ipairs(spans) do
+		if span[1] >= cursor then
+			table.insert(out, text:sub(cursor, span[1] - 1))
+			table.insert(out, string.rep(fill, span[2] - span[1] + 1))
+			cursor = span[2] + 1
+		end
+	end
+	table.insert(out, text:sub(cursor))
+	return table.concat(out)
+end
+-- Identity matches in a decoded value as sorted { first, last, label }: names (longest first), then known UserIds seen
+-- with the names already masked.
+local function matchSpans(text)
+	local spans = {}
+	local matcher = privacyMatcher()
+	if #matcher > 0 then
+		local working = text
+		local lowered = lowerFull(working)
+		for _, m in ipairs(matcher) do
+			local pos, cursor, out = 1, 1, nil
+			while true do
+				local i, j = findIdentity(lowered, m, pos)
+				if not i then
+					break
+				end
+				if tokenBoundary(working, i, j, m.short, false) then
+					out = out or {}
+					table.insert(out, working:sub(cursor, i - 1))
+					table.insert(out, string.rep("\1", j - i + 1))
+					table.insert(spans, { i, j, if m.isLocal then "LocalPlayer" else "OtherPlayer" })
+					cursor, pos = j + 1, j + 1
+				else
+					pos = i + 1
+				end
+				privacyMaybeYield()
+			end
+			if out ~= nil then
+				table.insert(out, working:sub(cursor))
+				working = table.concat(out)
+				lowered = lowerFull(working)
+			end
+		end
+	end
+	if next(privacy.userIds) ~= nil and text:find("%d") then
+		local masked = if #spans > 0 then blankSpans(text, spans, "x") else text
+		local pos = 1
+		while true do
+			local i, j = masked:find("%d+", pos)
+			if not i then
+				break
+			end
+			if j - i < 15 and knownUserIdDigits(masked:sub(i, j)) and userIdRunBounded(masked, i, j, false) then
+				table.insert(spans, { i, j, "UserId" })
+			end
+			pos = j + 1
+			privacyMaybeYield()
+		end
+	end
+	table.sort(spans, function(a, b)
+		return a[1] < b[1]
+	end)
+	return spans
+end
+local function scrubEscapedLiteral(src)
+	local decoded, lo, hi = decodeLiteral(src)
+	local spans = matchSpans(decoded)
+	if #spans == 0 then
+		return src
+	end
+	local out, cursor = {}, 1
+	for _, span in ipairs(spans) do
+		local first, last = lo[span[1]], hi[span[2]]
+		if first >= cursor then -- two matches inside one escape: the first label covers both
+			table.insert(out, src:sub(cursor, first - 1))
+			table.insert(out, span[3])
+			cursor = last + 1
+		end
+	end
+	table.insert(out, src:sub(cursor))
+	return table.concat(out)
+end
 local function sourceMayContainIdentity(text)
 	local lowered = lowerFull(text)
 	for _, m in ipairs(privacyMatcher()) do
-		if lowered:find(m.text, 1, true) then
+		if findIdentity(lowered, m, 1) then
 			return true
 		end
 	end
@@ -890,11 +1181,12 @@ local function privacySource(text)
 	if type(text) ~= "string" or (#privacy.nameList == 0 and next(privacy.userIds) == nil) then
 		return text
 	end
-	if not sourceMayContainIdentity(text) then
+	if not sourceMayContainIdentity(text) and not text:find("\\", 1, true) then -- an escape can spell an identity
 		return text
 	end
 	local ranges = {}
-	scanLiterals(text, 1, false, ranges, 0)
+	scanLiterals(text, ranges)
+	-- O(R log R) in the number of literals R, within the O(N log N) budget of AGENTS.md; do not replace.
 	table.sort(ranges, function(a, b)
 		return a[1] < b[1]
 	end)
@@ -903,10 +1195,12 @@ local function privacySource(text)
 		local first, last = range[1], range[2]
 		if first >= cursor and last >= first then
 			table.insert(out, text:sub(cursor, first - 1))
-			table.insert(
-				out,
-				privacyScrub(text:sub(first, last), "LocalPlayer", "OtherPlayer", "UserId", false, range[3] == true)
-			)
+			local body = text:sub(first, last)
+			if range[3] == true and body:find("\\", 1, true) then
+				table.insert(out, scrubEscapedLiteral(body))
+			else
+				table.insert(out, privacyScrub(body, "LocalPlayer", "OtherPlayer", "UserId", false, false))
+			end
 			cursor = last + 1
 		end
 	end
