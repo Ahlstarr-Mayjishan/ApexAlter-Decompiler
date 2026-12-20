@@ -1215,6 +1215,31 @@ return {}
             self.assertEqual(diff["scripts"]["comparison"], "paths-only")
             self.assertIn("modifications unknown", diff["markdown"])
 
+    def test_script_churn_incomplete_hashes(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        old = self.fixture
+        new = Fixture(self.base / "new")
+        old.add("same", "Shared", "specials", "return 1")
+        new.add("same", "Shared", "specials", "return 2")
+        new.add("extra", "NewModule", "specials", "return 3")
+        old.write().graph()
+        new.write().graph()
+        path = old.root / "_ref/hashes.json"
+        original = path.read_bytes()
+        rows = json.loads(original)["scripts"]
+        idx = GameRefIndex(new.root)
+        for bad in (rows[:-1], [rows[0], rows[0]], [rows[0], dict(rows[1], sha256="bad")],
+                    [rows[0], dict(rows[1], pathSegments=["Wrong"])], [None], None, "{"):
+            with self.subTest(bad=type(bad).__name__):
+                path.write_bytes(b"{" if bad == "{" else ref.json_bytes({"scripts": bad}))
+                diff = idx.get_update_diff(str(old.root), as_markdown=True)
+                self.assertEqual(diff["summary"]["scriptsAdded"], 1)
+                self.assertEqual(diff["summary"]["scriptsRemoved"], 0)
+                self.assertEqual(diff["scripts"]["comparison"], "paths-only")
+                self.assertIn("modifications unknown", diff["markdown"])
+        path.write_bytes(original)
+        self.assertEqual(idx.get_update_diff(str(old.root))["summary"]["scriptsModified"], 1)
+
     def test_script_churn_duplicate_order_and_counts(self):
         from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces
         old = self.fixture

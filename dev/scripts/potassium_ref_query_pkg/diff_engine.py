@@ -144,15 +144,36 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
             })
 
     # 4. Data / Balance Table diff (top gameplay pure-data tables present in both)
-    hashed = all((ref / "hashes.json").is_file() for ref in (old_ref, new_ref))
-
-    def script_rows(ref, graph):
-        if hashed:
-            return json.loads((ref / "hashes.json").read_text(encoding="utf-8"))["scripts"]
+    def graph_rows(graph):
         scripts = graph.get("scripts", {})
         return [n for n in graph["nodes"] if n["id"] in scripts or n.get("readableFile")]
 
-    old_rows, new_rows = script_rows(old_ref, old_g), script_rows(new_ref, new_g)
+    def hash_rows(ref, nodes):
+        # A partial or mismatched sidecar would turn missing rows into false churn.
+        try:
+            data = json.loads((ref / "hashes.json").read_bytes())
+        except (OSError, ValueError, RecursionError):
+            return None
+        rows = data.get("scripts") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or len(rows) != len(nodes):
+            return None
+        remaining = {n["id"]: n for n in nodes}
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                return None
+            node = remaining.pop(row["id"], None)
+            if node is None or any(row.get(k) != node.get(k) for k in ("pathSegments", "classPath", "className")):
+                return None
+            sha = row.get("sha256")
+            if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha):
+                return None
+        return rows
+
+    old_nodes, new_nodes = graph_rows(old_g), graph_rows(new_g)
+    old_rows, new_rows = hash_rows(old_ref, old_nodes), hash_rows(new_ref, new_nodes)
+    hashed = old_rows is not None and new_rows is not None
+    if not hashed:
+        old_rows, new_rows = old_nodes, new_nodes
 
     def tables(graph, rows):
         # IDs join records only within a single export.
@@ -294,7 +315,7 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
 
 def format_diff_markdown(diff: dict) -> str:
     s = diff["summary"]
-    modified = ("modifications unknown (missing hashes.json)" if diff["scripts"].get("comparison") == "paths-only"
+    modified = ("modifications unknown (missing or inconsistent hashes.json)" if diff["scripts"].get("comparison") == "paths-only"
                 else f"~{s['scriptsModified']} modified")
     lines = [
         "# Semantic Game Update Diff",
