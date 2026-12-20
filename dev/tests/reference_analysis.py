@@ -1173,8 +1173,8 @@ return {}
                                               readers=[dict(script="reader", line=14)])]},
         })
         forward = graph.find_shortest_path("writer", "listener")
-        self.assertIn("Reader:14", forward["steps"][1])
-        self.assertIn("Listener:34", forward["steps"][3])
+        self.assertIn("Attribute: Ready --[read]--> Reader:14", forward["steps"][1])
+        self.assertIn("Event --[Listen]--> Listener:34", forward["steps"][3])
         self.assertNotIn("OtherSite", forward["mermaid"])
         self.assertEqual([(e["scriptId"], e["line"]) for e in forward["evidence"]],
                          [("writer", 7), ("reader", 14), ("reader", 22), ("listener", 34)])
