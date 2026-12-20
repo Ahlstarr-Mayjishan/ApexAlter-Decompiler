@@ -892,6 +892,167 @@ local function scanLiterals(text, ranges)
 		end
 	end
 end
+-- Escaped string literals (mirror of `_scrub_escaped_literal` in privacy.py): the body is decoded to its runtime value, every
+-- decoded byte remembers the source span it came from, identities are matched in the VALUE (as UTF-8 bytes; escape bytes
+-- that are not valid UTF-8 never match) with the plain-text boundary rules, and each match replaces the whole source span of its bytes with the label. Other escapes stay byte-for-byte.
+local simpleEscapes = { n = "\n", t = "\t", r = "\r", a = "\a", b = "\b", f = "\f", v = "\v" }
+local NO_CHAR = "\255" -- an invalid escape decodes to a byte that is never valid UTF-8; raw escape bytes stay bytes
+local function decodeLiteral(src)
+	local parts, lo, hi, n = {}, {}, {}, 0
+	local size, pos, count = #src, 1, 0
+	while pos <= size do
+		local e = src:find("\\", pos, true)
+		local stop = if e then e - 1 else size
+		if stop >= pos then
+			table.insert(parts, src:sub(pos, stop))
+			for k = pos, stop do
+				n += 1
+				lo[n], hi[n] = k, k
+			end
+		end
+		if e == nil then
+			break
+		end
+		count += 1
+		if count % 256 == 0 then
+			privacyMaybeYield()
+		end
+		local kind = src:sub(e + 1, e + 1)
+		local last, value = e + 1, NO_CHAR -- last byte of the escape, decoded bytes (nil: none)
+		if kind == "" then
+			last = e
+		elseif kind == "z" then
+			last = (src:find("[^ \t\r\n\f\v]", e + 2) or size + 1) - 1
+			value = nil
+		elseif kind == "x" then
+			local hex = src:match("^%x%x", e + 2)
+			if hex ~= nil then
+				last = e + 3
+				value = string.char(tonumber(hex, 16))
+			end
+		elseif kind:match("^%d$") then
+			local digits = src:match("^%d%d?%d?", e + 1)
+			last = e + #digits
+			local code = tonumber(digits)
+			if code < 256 then
+				value = string.char(code)
+			end
+		elseif kind == "u" and src:sub(e + 2, e + 2) == "{" then
+			local digits = src:match("^%x*", e + 3)
+			last = e + 2 + #digits
+			if src:sub(last + 1, last + 1) == "}" then
+				last += 1
+			end
+			local code = if #digits > 0 then tonumber(digits, 16) else -1
+			if code >= 0 and code <= 0x10FFFF and not (code >= 0xD800 and code <= 0xDFFF) then
+				value = utf8.char(code)
+			end
+		elseif kind == "\r" then
+			value = "\n"
+			if src:sub(e + 2, e + 2) == "\n" then
+				last = e + 2
+			end
+		else
+			value = simpleEscapes[kind] or kind
+		end
+		if value ~= nil then
+			table.insert(parts, value)
+			for _ = 1, #value do
+				n += 1
+				lo[n], hi[n] = e, last
+			end
+		end
+		pos = last + 1
+	end
+	return table.concat(parts), lo, hi
+end
+-- `text` with every { first, last } span overwritten by `fill` bytes (same length, so offsets are kept).
+local function blankSpans(text, spans, fill)
+	table.sort(spans, function(a, b)
+		return a[1] < b[1]
+	end)
+	local out, cursor = {}, 1
+	for _, span in ipairs(spans) do
+		if span[1] >= cursor then
+			table.insert(out, text:sub(cursor, span[1] - 1))
+			table.insert(out, string.rep(fill, span[2] - span[1] + 1))
+			cursor = span[2] + 1
+		end
+	end
+	table.insert(out, text:sub(cursor))
+	return table.concat(out)
+end
+-- Identity matches in a decoded value as sorted { first, last, label }: names (longest first), then known UserIds seen
+-- with the names already masked.
+local function matchSpans(text)
+	local spans = {}
+	local matcher = privacyMatcher()
+	if #matcher > 0 then
+		local working = text
+		local lowered = lowerFull(working)
+		for _, m in ipairs(matcher) do
+			local pos, cursor, out = 1, 1, nil
+			while true do
+				local i, j = lowered:find(m.text, pos, true)
+				if not i then
+					break
+				end
+				if tokenBoundary(working, i, j, m.short, false) then
+					out = out or {}
+					table.insert(out, working:sub(cursor, i - 1))
+					table.insert(out, string.rep("\1", j - i + 1))
+					table.insert(spans, { i, j, if m.isLocal then "LocalPlayer" else "OtherPlayer" })
+					cursor, pos = j + 1, j + 1
+				else
+					pos = i + 1
+				end
+				privacyMaybeYield()
+			end
+			if out ~= nil then
+				table.insert(out, working:sub(cursor))
+				working = table.concat(out)
+				lowered = lowerFull(working)
+			end
+		end
+	end
+	if next(privacy.userIds) ~= nil and text:find("%d") then
+		local masked = if #spans > 0 then blankSpans(text, spans, "x") else text
+		local pos = 1
+		while true do
+			local i, j = masked:find("%d+", pos)
+			if not i then
+				break
+			end
+			if j - i < 15 and knownUserIdDigits(masked:sub(i, j)) and userIdRunBounded(masked, i, j, false) then
+				table.insert(spans, { i, j, "UserId" })
+			end
+			pos = j + 1
+			privacyMaybeYield()
+		end
+	end
+	table.sort(spans, function(a, b)
+		return a[1] < b[1]
+	end)
+	return spans
+end
+local function scrubEscapedLiteral(src)
+	local decoded, lo, hi = decodeLiteral(src)
+	local spans = matchSpans(decoded)
+	if #spans == 0 then
+		return src
+	end
+	local out, cursor = {}, 1
+	for _, span in ipairs(spans) do
+		local first, last = lo[span[1]], hi[span[2]]
+		if first >= cursor then -- two matches inside one escape: the first label covers both
+			table.insert(out, src:sub(cursor, first - 1))
+			table.insert(out, span[3])
+			cursor = last + 1
+		end
+	end
+	table.insert(out, src:sub(cursor))
+	return table.concat(out)
+end
 local function sourceMayContainIdentity(text)
 	local lowered = lowerFull(text)
 	for _, m in ipairs(privacyMatcher()) do
@@ -913,7 +1074,7 @@ local function privacySource(text)
 	if type(text) ~= "string" or (#privacy.nameList == 0 and next(privacy.userIds) == nil) then
 		return text
 	end
-	if not sourceMayContainIdentity(text) then
+	if not sourceMayContainIdentity(text) and not text:find("\\", 1, true) then -- an escape can spell an identity
 		return text
 	end
 	local ranges = {}
@@ -927,10 +1088,12 @@ local function privacySource(text)
 		local first, last = range[1], range[2]
 		if first >= cursor and last >= first then
 			table.insert(out, text:sub(cursor, first - 1))
-			table.insert(
-				out,
-				privacyScrub(text:sub(first, last), "LocalPlayer", "OtherPlayer", "UserId", false, range[3] == true)
-			)
+			local body = text:sub(first, last)
+			if range[3] == true and body:find("\\", 1, true) then
+				table.insert(out, scrubEscapedLiteral(body))
+			else
+				table.insert(out, privacyScrub(body, "LocalPlayer", "OtherPlayer", "UserId", false, false))
+			end
 			cursor = last + 1
 		end
 	end

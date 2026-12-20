@@ -11,7 +11,6 @@ numbers and Roblox structs and drop everything that could be personal data.
 from __future__ import annotations
 
 import re
-from bisect import bisect_left
 import unicodedata
 
 LOCAL_TOKEN = "<LocalPlayer>"
@@ -60,33 +59,52 @@ def _escape_before(text, s):
     return _backslash_run(text, s) % 2 == 1
 
 
-def mask_ids(text, ids, token, escapes=False):
-    """Replace known UserId digit runs (3+ digits, like the exporter's >= 100); a letter or dot may touch the run
-    (`Plot123`, `Plots.123.X`), but hex/binary literals, fractions and exponents are left alone. Backslash boundary rule:
-    only inside a short-quoted script string (`escapes=True`; never in comments, long brackets or plain text) does an
-    unescaped backslash (odd run, counted in full) start an escape (`\\123`, `\\u{123}`) and protect the digits."""
+def id_spans(text, ids, escapes=False):
+    """Spans `(start, end)` of known UserId digit runs (3+ digits, like the exporter's >= 100); a letter or dot may touch the
+    run (`Plot123`, `Plots.123.X`), but hex/binary literals, fractions and exponents are left alone. Backslash boundary rule:
+    only with `escapes=True` (text that is still escape-encoded source) does an unescaped backslash (odd run, counted in
+    full) start an escape (`\\123`, `\\u{123}`) and protect the digits. Decoded string values use `escapes=False`."""
+    out = []
     if not ids or not text:
-        return text
-
-    def repl(m):
+        return out
+    for m in _NUMBER_RUN.finditer(text):
         if int(m.group(0)) not in ids:
-            return m.group(0)
+            continue
         s, e = m.span()
         before = text[max(0, s - 48):s]
         after = text[e:e + 3]
         if ((escapes and _escape_before(text, s)) or _HEX_BEFORE.search(before) or _FRAC_BEFORE.search(before)
                 or _EXP_BEFORE.search(before) or (after[:1] == "." and after[1:2].isdigit() and before[-1:] not in (".", "_") and not before[-1:].isalpha())
                 or (_EXP_AFTER.match(after) and not before[-1:].isalpha() and before[-1:] != "_")):
-            return m.group(0)
-        return token
-    return _NUMBER_RUN.sub(repl, text)
+            continue
+        out.append((s, e))
+    return out
+
+
+def mask_ids(text, ids, token, escapes=False):
+    """Replace the spans found by `id_spans` with `token`."""
+    spans = id_spans(text, ids, escapes)
+    if not spans:
+        return text
+    out, cursor = [], 0
+    for s, e in spans:
+        out.append(text[cursor:s])
+        out.append(token)
+        cursor = e
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 _SPECIAL_CHAR = re.compile(r"[-\"'`\[{}]")
 _LONG_OPEN = re.compile(r"\[(=*)\[")
 _LINE_END = re.compile(r"[\r\n]")
 _QUOTE_STOP = {'"': re.compile(r'[\\\r\n"]'), "'": re.compile(r"[\\\r\n']")}
 _BACKTICK_STOP = re.compile(r"[\\`{]")
 _STRING_WS = re.compile(r"[ \t\r\n\f\v]*")
-_ESCAPE_SPAN = re.compile(r"\\(?:u\{[^}]*\}?|x[0-9A-Fa-f]*|\d+|z\s*|[\s\S])")
+# One Luau string escape: `\z` + whitespace, `\xHH`, `\ddd` (1-3 digits), `\u{...}`, escaped CRLF, any other `\c`.
+_DECODE_ESCAPE = re.compile(r"\\(?:z[ \t\r\n\f\v]*|x(?:[0-9A-Fa-f]{2})?|[0-9]{1,3}|u\{[0-9A-Fa-f]*\}?|\r\n|[\s\S]|)")
+_SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "\r": "\n"}
+_BAD_BYTE = b"\xff"  # an invalid escape decodes to a byte that is never valid UTF-8
 
 
 def _scan_literals(text, out, groups):
@@ -250,6 +268,19 @@ def _fold_map(text):
     return "".join(out), (starts, ends)
 
 
+def _blank_spans(text, spans, fill):
+    """`text` with every `(start, end, ...)` span overwritten by `fill` characters (same length, so offsets are kept)."""
+    out, cursor = [], 0
+    for span in sorted(spans):
+        if span[0] < cursor:
+            continue
+        out.append(text[cursor:span[0]])
+        out.append(fill * (span[1] - span[0]))
+        cursor = span[1]
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 class PlayerNames:
     """Known account names -> `<LocalPlayer>` / `<OtherPlayer>`; whole-token, case-sensitive, >= 3 chars."""
 
@@ -304,18 +335,17 @@ class PlayerNames:
         token = known or (LOCAL_TOKEN if match.group("child") in _LOCAL_ONLY_CHILDREN else OTHER_TOKEN)
         return "Players" + match.group("sep") + _tok(token, ident)
 
-    def _replace_names(self, text, rx, ident=False, escapes=False):
-        """Replace known names bounded by a non-letter or a case transition (`Bobby_kills`, `ScoreBobbyBonus`; not `Bobsled`).
-        Matching runs on casefolded text; spans map back to the original string, so the rest of the text is untouched."""
+    def _name_spans(self, text, rx, escapes=False):
+        """Spans `(start, end, token)` of known names bounded by a non-letter or a case transition (`Bobby_kills`,
+        `ScoreBobbyBonus`; not `Bobsled`). Matching runs on casefolded text; spans map back to the original string."""
+        spans = []
         if text.isascii():
             if rx.search(text) is None:  # cheap prefilter: no candidate, no lowercase copy
-                return text
+                return spans
         elif rx.search(unicodedata.normalize("NFKC", text).casefold()) is None:  # whole-text fold runs in C; the index map is built only on a hit
-            return text
+            return spans
         folded, index = _fold_map(text)
-        if rx.search(folded) is None:
-            return text
-        out, pos, last = [], 0, 0
+        pos, last = 0, 0
         while True:
             m = rx.search(folded, pos)
             if m is None:
@@ -327,19 +357,29 @@ class PlayerNames:
             ok_before = (not before or not before.isalpha() or (before.islower() and first.isupper())
                          or (before in "abfnrtvz" and start >= 2 and text[start - 2] == "\\"))  # `\n` escape letter, not part of a word
             ok_after = not after or not after.isalpha() or after.isupper()
-            if escapes and before == "\\":  # in a short-quoted source string, a backslash before the match starts an escape unless itself escaped
+            if escapes and before == "\\":  # a backslash before the match starts an escape unless itself escaped
                 run = 0
                 while start - 1 - run >= 0 and text[start - 1 - run] == "\\":
                     run += 1
                 if run % 2 == 1:
                     ok_before = False
             if ok_before and ok_after and start >= last:
-                out.append(text[last:start])
-                out.append(_tok(self._lower.get(" ".join(m.group(0).split()), OTHER_TOKEN), ident))
+                spans.append((start, end, self._lower.get(" ".join(m.group(0).split()), OTHER_TOKEN)))
                 last = end
                 pos = m.end()
             else:
                 pos = m.start() + 1
+        return spans
+
+    def _replace_names(self, text, rx, ident=False, escapes=False):
+        spans = self._name_spans(text, rx, escapes)
+        if not spans:
+            return text
+        out, last = [], 0
+        for start, end, token in spans:
+            out.append(text[last:start])
+            out.append(_tok(token, ident))
+            last = end
         out.append(text[last:])
         return "".join(out)
 
@@ -375,88 +415,127 @@ class PlayerNames:
             text = mask_ids(text, self.user_ids, token, escapes)
         return text
 
+    def _match_spans(self, text):
+        """Identity matches in a plain (already decoded) string, as sorted `(start, end, label)` with identifier-safe labels:
+        `Players.<x>.PlayerGui` names, then account names, then known UserIds (seen with the names already masked)."""
+        spans = []
+        if "Players" in text:
+            for m in _STRAY.finditer(text):
+                name = m.group("name")
+                if name.strip("_").lower() in _RESERVED or name.strip("_").lower() == "otherplayer" or _PLACEHOLDER_SEG.search(name):
+                    continue
+                token = self.names.get(name) or (LOCAL_TOKEN if m.group("child") in _LOCAL_ONLY_CHILDREN else OTHER_TOKEN)
+                spans.append((m.start("name"), m.end("name"), _tok(token, True)))
+        rx = self._regex()
+        if rx is not None:
+            masked = _blank_spans(text, spans, "\x01") if spans else text
+            spans += [(s, e, _tok(t, True)) for s, e, t in self._name_spans(masked, rx, False)]
+        if self.user_ids:
+            masked = _blank_spans(text, spans, "x") if spans else text
+            token = _tok(USERID_TOKEN, True)
+            spans += [(s, e, token) for s, e in id_spans(masked, self.user_ids, False)]
+        spans.sort()
+        return spans
+
+    def _scrub_escaped_literal(self, part):
+        """Scrub one string-literal body that holds backslash escapes. The body is decoded to its runtime value (every decoded
+        character remembers the source span it came from), identities are matched in the VALUE with the plain-text boundary
+        rules (a letter touching a name keeps it; an id may not be part of a number literal), and each match replaces the
+        whole source span of its characters with the label. Every other escape stays byte-for-byte. One pass, O(len)."""
+        buf, lo, hi = bytearray(), [], []  # runtime value as UTF-8/raw bytes; one source span per byte
+        pos = 0
+
+        def plain(frm, to):
+            run = part[frm:to]
+            if run.isascii():
+                buf.extend(run.encode())
+                lo.extend(range(frm, to))
+                hi.extend(range(frm + 1, to + 1))
+                return
+            for k, ch in enumerate(run, frm):
+                raw = ch.encode("utf-8")
+                buf.extend(raw)
+                lo.extend([k] * len(raw))
+                hi.extend([k + 1] * len(raw))
+
+        for m in _DECODE_ESCAPE.finditer(part):
+            s, e = m.span()
+            if s > pos:
+                plain(pos, s)
+            pos = e
+            kind = part[s + 1:s + 2]
+            if kind == "z":
+                continue  # skipped whitespace produces no byte
+            value = _BAD_BYTE
+            if kind == "x":
+                if e - s == 4:
+                    value = bytes([int(part[s + 2:e], 16)])
+            elif kind and kind in "0123456789":
+                code = int(part[s + 1:e])
+                if code < 256:
+                    value = bytes([code])
+            elif kind == "u" and part[s + 2:s + 3] == "{":
+                digits = part[s + 3:e].rstrip("}")
+                code = int(digits, 16) if digits else -1
+                if 0 <= code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
+                    value = chr(code).encode("utf-8")
+            elif kind:
+                value = _SIMPLE_ESCAPES.get(part[s + 1:e], part[s + 1:e] if e - s == 2 else "\n").encode("utf-8")
+            buf.extend(value)
+            lo.extend([s] * len(value))
+            hi.extend([e] * len(value))
+        if pos < len(part):
+            plain(pos, len(part))
+        # Invalid or partial UTF-8 bytes become lone surrogates: never letters or digits, so they never match.
+        decoded = buf.decode("utf-8", "surrogateescape")
+        spans = self._match_spans(decoded)
+        if not spans:
+            return part
+        if len(decoded) == len(buf):
+            starts = None
+        else:  # byte offset of every decoded character
+            starts, at = [], 0
+            for ch in decoded:
+                starts.append(at)
+                c = ord(ch)
+                at += 1 if c < 0x80 or 0xDC80 <= c <= 0xDCFF else 2 if c < 0x800 else 3 if c < 0x10000 else 4
+            starts.append(at)
+        out, cursor = [], 0
+        for start, end, label in spans:
+            if starts is not None:
+                start, end = starts[start], starts[end]
+            s, e = lo[start], hi[end - 1]
+            if s < cursor:  # two matches inside one escape: the first label covers both
+                continue
+            out.append(part[cursor:s])
+            out.append(label)
+            cursor = e
+        out.append(part[cursor:])
+        return "".join(out)
+
     def scrub_source_text(self, text: str) -> str:
         """Scrub names and known UserIds inside comments and string literals only (all Luau string forms); code identifiers and
-        keywords are never touched. A string's change is kept only if that literal still lexes, so output lexes wherever input did.
-        `Players.<x>.PlayerGui` inside those segments is normalized even when no account was learned."""
+        keywords are never touched. Quoted and backtick-text literals that hold escapes are matched on their decoded value
+        (`_scrub_escaped_literal`), so `"Ca\\x66e"` and `"\\x33\\x32\\x31"` are masked while a `\\xA321` byte followed by `21` is not
+        an id. `Players.<x>.PlayerGui` inside those segments is normalized even when no account was learned."""
         if not text or not (self.names or self.user_ids or "Players" in text):
             return text
-        try:
-            from .luau_parser import lex
-        except ImportError:
-            lex = None
-
-        pieces, groups = [], []
-        _scan_literals(text, pieces, groups)
-        repl, cursor = [], 0  # [start, end, new, kind]
-        for lit_start, lit_end, start, end, kind in pieces:
+        pieces = []
+        _scan_literals(text, pieces, [])
+        out, cursor = [], 0
+        for _lit_start, _lit_end, start, end, kind in pieces:
             if start < cursor or end <= start:
                 continue
             part = text[start:end]
-            new = self.scrub(part, ident=True, escapes=kind in ("q", "b"))
-            if new != part and kind in ("q", "l") and lex is not None:
-                whole = text[lit_start:lit_end]
-                try:
-                    lex(whole)
-                except Exception:
-                    pass
-                else:
-                    try:
-                        lex(text[lit_start:start] + new + text[end:lit_end])
-                    except Exception:
-                        new = part
-            repl.append([start, end, new, kind])
-            cursor = end
-        if lex is not None and groups:
-            starts = [r[0] for r in repl]
-            for gs, ge in groups:  # a backtick literal is re-lexed whole, `{...}` parts included
-                lo, hi = bisect_left(starts, gs), bisect_left(starts, ge)
-                items = [r for r in repl[lo:hi] if r[2] != text[r[0]:r[1]]]
-                if not items:
-                    continue
-
-                def rebuilt(rows):
-                    parts, at = [], gs
-                    for r in rows:
-                        parts.append(text[at:r[0]])
-                        parts.append(r[2])
-                        at = r[1]
-                    parts.append(text[at:ge])
-                    return "".join(parts)
-                try:
-                    lex(text[gs:ge])
-                except Exception:
-                    continue
-                try:
-                    lex(rebuilt(repl[lo:hi]))
-                    continue
-                except Exception:
-                    pass
-                for r in repl[lo:hi]:  # keep the literal; mask only plain text outside escapes
-                    if r[3] == "b":
-                        r[2] = self._scrub_outside_escapes(text[r[0]:r[1]])
-                try:
-                    lex(rebuilt(repl[lo:hi]))
-                except Exception:
-                    for r in repl[lo:hi]:
-                        r[2] = text[r[0]:r[1]]
-        out, cursor = [], 0
-        for start, end, new, _kind in repl:
-            out.append(text[cursor:start])
-            out.append(new)
-            cursor = end
+            if kind in ("q", "b") and "\\" in part:
+                new = self._scrub_escaped_literal(part)
+            else:
+                new = self.scrub(part, ident=True, escapes=False)
+            if new != part:
+                out.append(text[cursor:start])
+                out.append(new)
+                cursor = end
         out.append(text[cursor:])
-        return "".join(out)
-
-    def _scrub_outside_escapes(self, part):
-        """Fallback for a backtick text piece whose full scrub no longer lexes: escapes (`\\n`, `\\x41`, `\\u{..}`, `\\123`) stay
-        byte-for-byte and only the plain text between them is masked."""
-        out, pos = [], 0
-        for m in _ESCAPE_SPAN.finditer(part):
-            out.append(self.scrub(part[pos:m.start()], ident=True, escapes=False))
-            out.append(m.group(0))
-            pos = m.end()
-        out.append(self.scrub(part[pos:], ident=True, escapes=False))
         return "".join(out)
 
     def scrub_source(self, raw: bytes) -> bytes:

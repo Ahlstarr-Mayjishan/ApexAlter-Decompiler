@@ -37,6 +37,8 @@ SOURCE_CASES = [
     # round 2: hex/unicode escapes protect digits, \\z skips whitespace, comments and short strings end at CR or LF,
     # interpolation depth is unbounded
     "return `\\x321`", "return '\\x321'", "return `\\u{321}`", "return `\\\\x321`", "return -- \\x321\n",
+    # round 3: names after a complete hex escape, and a UserId overlapping its final hex digit
+    "return `\\xABTestUserA`", "return '\\xABTestUserA'", "return `\\xA321Cafe`", "return '\\xA321Cafe'",
     "return 'x\\z\nTestUserA'", "return 'x\\z\r\n  TestUserA'", "return 'x\\z\rTestUserA'",
     "-- TestUserA\rlocal TestUserA=1", "-- TestUserA\r\nlocal TestUserA=1", "local s = 'TestUserA\rlocal TestUserA=1",
     "return " + "`{" * 13 + "TestUserA" + "}`" * 13, "return " + "`{" * 50 + "TestUserA" + "}`" * 50,
@@ -44,7 +46,40 @@ SOURCE_CASES = [
     # (4) pathological nesting
     "[[" * 200 + "TestUserA", "`{" * 20 + "'TestUserA'", "[" * 50 + "TestUserA",
 ]
+# Escaped string literals: identities are matched in the DECODED value; the label replaces the whole source span of the
+# match and every other escape stays byte-for-byte. (input, expected) pairs, checked in Python and in the exporter.
+# Boundary rule for decoded values: the plain-text rule (a letter touching a name keeps it; ids follow `mask_ids`).
+ESCAPED_CASES = [
+    (r'return "TestUser\x41"', r'return "LocalPlayer"'),
+    (r'return "\x33\x32\x31"', r'return "UserId"'),
+    (r'return "\x41321"', r'return "\x41UserId"'),
+    (r'return "\xA321"', r'return "\xA321"'),
+    (r'return "\\xA321"', r'return "\\xAUserId"'),
+    (r'return "\84estUserA \051\050\049"', r'return "LocalPlayer UserId"'),
+    (r'return "\u{54}estUserA \u{33}21"', r'return "LocalPlayer UserId"'),
+    (r'return "\u{1F600}TestUserA\u{1F600}"', r'return "\u{1F600}LocalPlayer\u{1F600}"'),
+    ('return "Test\\z\n   UserA"', 'return "LocalPlayer"'),
+    ('return "x\\z \r\n 32\\z\n 1"', 'return "x\\z \r\n UserId"'),
+    (r'return "\x41TestUserA"', r'return "\x41TestUserA"'),
+    (r"return `TestUserA{x}\x33\x32\x31{y}Test\x55serA`", r"return `LocalPlayer{x}UserId{y}LocalPlayer`"),
+    (r"return `{x}TestUser\x41`", r"return `{x}LocalPlayer`"),
+    (r"return [[TestUserA \123 \x66]]", r"return [[LocalPlayer \123 \x66]]"),
+    (r"return 'Test\65 \x54estUserA'", r"return 'Test\65 LocalPlayer'"),
+    ('return "a\\\nTestUser\\x41"', 'return "a\\\nLocalPlayer"'),
+    (r'return "\n\t\x41\065\u{263A}\\ \xA3\200\x4 \q 21 \1234 \u{110000}"', None),
+    (r'return "\\"', None),
+    # non-ASCII names (fake DisplayName `Càfe` = UTF-8 C3 A0 inside): escape bytes decode as raw bytes and match as UTF-8
+    (r'return "C\xC3\xA0fe \67\195\160fe C\xc3\160fe Càfe \u{43}\u{E0}fe Cà\x66e C\xC3\xA0\x66\x65"', r'return "LocalPlayer LocalPlayer LocalPlayer LocalPlayer LocalPlayer LocalPlayer LocalPlayer"'),
+    (r'return "\xC3\x89C\xC3\xA0fe É\x43àfe"', r'return "\xC3\x89C\xC3\xA0fe É\x43àfe"'),  # a non-ASCII capital letter touches the name: not a match
+    (r'return "x\xC3\xA0fe C\xC3fe C\xA0fe C\xE0\xA0fe C\xC3\xC3\xA0 \xC3 \xFF \195 \1234"', None),  # partial or invalid UTF-8: unchanged
+    (r'return "\xC3"', None),
+]
 PLAIN_CASES = ["id 123456789012345 x", "id 1234567890123456 x", "id 123456789 x", "\\TestUserA", "rbxassetid://321"]
+
+
+for _pair in ESCAPED_CASES:
+    if _pair[1] is None:  # a string full of escapes and no identity: must come back byte-identical
+        ESCAPED_CASES[ESCAPED_CASES.index(_pair)] = (_pair[0], _pair[0])
 
 
 def lua_str(value):
@@ -56,6 +91,7 @@ def python_names():
     names = pv.PlayerNames()
     names.user_ids.update((123456789, 321, 123456789012345))
     names.add("TestUserA", local=True)
+    names.add("C\u00e0fe", local=True)
     return names
 
 
@@ -64,10 +100,12 @@ def parity_block():
     lines = ["-- parity: Python scrub_source_text / scrub vs exporter privacySource / privacyScrub",
              "privacy.nameList = {}", "privacy.userIds = {}",
              "privacy.userIds[123456789] = true", "privacy.userIds[321] = true", "privacy.userIds[123456789012345] = true",
-             'privacyAddIdentity("TestUserA", "<LocalPlayer>", true)', "privacy.version += 1",
+             'privacyAddIdentity("TestUserA", "<LocalPlayer>", true)', "privacyAddIdentity(" + lua_str("C\u00e0fe") + ', "<LocalPlayer>", true)', "privacy.version += 1",
              "local sourceCases, plainCases = {}, {}"]
     for case in SOURCE_CASES:
         lines.append("table.insert(sourceCases, { %s, %s })" % (lua_str(case), lua_str(names.scrub_source_text(case))))
+    for source, expected in ESCAPED_CASES:
+        lines.append("table.insert(sourceCases, { %s, %s })" % (lua_str(source), lua_str(expected)))
     for case in PLAIN_CASES:
         lines.append("table.insert(plainCases, { %s, %s })" % (lua_str(case), lua_str(names.scrub(case, ident=True, escapes=False))))
     lines += [
@@ -132,6 +170,11 @@ def privacy_block(text):
 
 
 class ExporterPrivacyBoundary(unittest.TestCase):
+    def test_escaped_literals_python(self):
+        names = python_names()
+        for source, expected in ESCAPED_CASES:
+            self.assertEqual(names.scrub_source_text(source), expected, source)
+
     def test_lexer_parity_with_python_under_luau(self):
         luau = shutil.which("luau")
         if not luau:
