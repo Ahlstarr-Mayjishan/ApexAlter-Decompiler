@@ -54,8 +54,10 @@ class TypedGraph:
                 self.clone_paths[path.lower()].add(owner)
         # A different script can share a clone path. Preserve direct lookup in that case.
         if self.clone_paths:
-            for node in self.vnodes.values():
-                self.clone_paths.pop(node["fullPath"].lower(), None)
+            for nid, node in self.vnodes.items():
+                path = node["fullPath"].lower()
+                if path in self.clone_paths:
+                    self.clone_paths[path].add(nid)
 
     def _is_library(self, node_id: str) -> bool:
         h = self.health_map.get(node_id)
@@ -176,7 +178,8 @@ class TypedGraph:
             owner = self.clone_map[key]
             return [owner] if owner in self.vnodes else []
         if q in self.clone_paths:
-            return sorted(n for n in self.clone_paths[q] if n in self.vnodes)[:limit]
+            owners = (n for n in self.clone_paths[q] if n in self.vnodes)
+            return sorted(owners, key=lambda n: (self.vnodes[n]["fullPath"].lower() != q, n))[:limit]
         scored = []
         for nid, info in self.vnodes.items():
             fp = info["fullPath"].lower()
@@ -196,6 +199,13 @@ class TypedGraph:
             scored.append((score, 1 if info["isLibrary"] else 0, -deg, fp, nid))
         scored.sort()
         return [item[4] for item in scored[:limit]]
+
+    def _ambiguous_clone(self, query: str, seeds: list[str]) -> dict | None:
+        # A path can name several different source owners. Never infer a route from ID order.
+        if len(seeds) > 1 and query.strip().lower() in self.clone_paths:
+            return {"query": query, "found": False, "error": "Ambiguous runtime path. Query by node ID.",
+                    "candidateIds": seeds}
+        return None
 
     def format_mermaid(self, node_ids: list[str], edges: list[dict], direction: str = "LR") -> str:
         """Render a syntax-verified Mermaid flowchart with distinct shapes per semantic type."""
@@ -249,6 +259,8 @@ class TypedGraph:
         seeds = self.resolve_seeds(query, limit=3)
         if not seeds:
             return {"query": query, "found": False, "error": "No matching script, remote, attribute, or tag found"}
+        if error := self._ambiguous_clone(query, seeds):
+            return error
         root = seeds[0]
         max_depth = max(1, min(int(depth), 4))
         cap = max(4, min(int(max_nodes), 60))
@@ -324,6 +336,9 @@ class TypedGraph:
         if not dst_seeds:
             return {"found": False, "error": f"Destination not found: {dst_query}"}
 
+        for query, seeds in ((src_query, src_seeds), (dst_query, dst_seeds)):
+            if error := self._ambiguous_clone(query, seeds):
+                return error
         src, dst = src_seeds[0], dst_seeds[0]
         limit_hops = max(1, min(int(max_hops), 10))
         if src == dst:
@@ -407,6 +422,8 @@ class TypedGraph:
         seeds = self.resolve_seeds(query, limit=3)
         if not seeds:
             return {"query": query, "found": False, "error": "No matching script, remote, attribute, or tag found"}
+        if error := self._ambiguous_clone(query, seeds):
+            return error
         root = seeds[0]
         max_depth = max(1, min(int(depth), 5))
         dir_mode = (direction or "both").strip().lower()

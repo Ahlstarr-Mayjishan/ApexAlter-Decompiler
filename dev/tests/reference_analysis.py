@@ -1147,6 +1147,27 @@ return {}
         self.assertEqual(collision.resolve_seeds("Modules/Copy222")[0], "distinct")
         self.assertEqual(collision.resolve_seeds("222"), ["1"])
 
+    def test_trace_ambiguous_runtime_path_requires_explicit_id(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        path = "Workspace/M"
+        data = {
+            "nodes": [dict(id=sid, className="ModuleScript", logicalPath=path if sid.startswith("copy") else sid)
+                      for sid in ("a", "b", "copy1", "copy2", "end")],
+            "dedup": {"canonicalMap": {"copy2": "b", "copy1": "a"}},
+            "edges": [dict(kind="require", source="b", target="end", line=9)],
+        }
+        graph = TypedGraph(data)
+        for result in (graph.find_shortest_path(path, "end"), graph.find_shortest_path("end", path),
+                       graph.render_subgraph(path), graph.analyze_impact(path)):
+            self.assertFalse(result["found"])
+            self.assertEqual(result["candidateIds"], ["a", "b"])
+        self.assertTrue(graph.find_shortest_path("copy2", "end")["found"])
+        self.assertFalse(graph.find_shortest_path("copy1", "end")["found"])
+        data["dedup"]["canonicalMap"]["copy1"] = "b"
+        self.assertTrue(TypedGraph(data).find_shortest_path(path, "end")["found"])
+        data["nodes"].append(dict(id="variant", className="ModuleScript", logicalPath=path))
+        self.assertEqual(TypedGraph(data).analyze_impact(path)["candidateIds"], ["variant", "b"])
+
     def test_trace_proof_require_diamond(self):
         from potassium_ref_query_pkg.graph_ops import TypedGraph
         graph = TypedGraph({
