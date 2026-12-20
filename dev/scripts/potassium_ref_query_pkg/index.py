@@ -1092,6 +1092,42 @@ class GameRefIndex:
             "top": [f"{item.get('kind')} {item.get('path')}" for item in changes[:top]],
         }
 
+    @staticmethod
+    def _critical_row(row):
+        if row.get("provenance") in {"missing-source", "pass4-bytecode-disasm"}:
+            return False
+        if any(row.get(k) is None for k in ("provenance", "isLibrary", "readabilityScore", "lineCount")):
+            return None
+        return not row["isLibrary"] and row["readabilityScore"] < 75 and row["lineCount"] >= 30
+
+    def _critical_total(self, health):
+        total = health.get("lowReadabilityCriticalCount")
+        if total is not None:
+            return total
+        preview = health.get("lowReadabilityCritical")
+        if preview is None:
+            return None
+        if len(preview) < 40:
+            return len(preview)
+        # A full legacy preview is only a lower bound. Reconstruct the total
+        # only when every unique script has the fields used by the analyzer.
+        cached = getattr(self, "_critical_total_cache", None)
+        if cached is not None and cached[0] is health:
+            return cached[1]
+        clones = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+        seen = count = 0
+        for sid, row in (health.get("perScript") or {}).items():
+            if sid in clones:
+                continue
+            seen += 1
+            critical = self._critical_row(row)
+            if critical is None:
+                return None
+            count += critical
+        total = count if seen == health.get("uniqueScripts") and count >= len(preview) else None
+        self._critical_total_cache = (health, total)
+        return total
+
     def _health_summary(self) -> dict:
         health = self._meta("decompileHealth", {}) or {}
         total = health.get("uniqueScripts", 0)
@@ -1121,7 +1157,7 @@ class GameRefIndex:
             "missingSourceCount": missing,
             "provenanceCounts": counts,
             "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
-            "lowReadabilityCritical": health.get("lowReadabilityCriticalCount", len(health.get("lowReadabilityCritical") or [])),
+            "lowReadabilityCritical": self._critical_total(health),
         }
 
     def _client_pacing_line(self) -> str | None:
@@ -1894,8 +1930,7 @@ class GameRefIndex:
             if fallback:
                 if not more_missing:
                     continue
-            elif (not more_low or row.get("isLibrary") or row.get("readabilityScore", 100) >= 75
-                  or row.get("lineCount", 0) < 30):
+            elif not more_low or not self._critical_row(row):
                 continue
             node = self._node_lookup(sid)
             if not node or node.get("runtimeCloneOf") is not None:
@@ -1922,7 +1957,7 @@ class GameRefIndex:
         scope = {
             "missingOrFallbackIndexed": len(missing),
             "lowReadabilityCriticalIndexed": len(low),
-            "lowReadabilityCriticalTotal": health.get("lowReadabilityCriticalCount"),
+            "lowReadabilityCriticalTotal": self._critical_total(health),
         }
         if q:
             missing = [x for x in missing if q in x.get("logicalPath", "").lower() or q in x.get("provenance", "").lower()]

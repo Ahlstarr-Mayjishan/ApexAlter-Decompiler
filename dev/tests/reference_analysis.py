@@ -2104,6 +2104,16 @@ return {}
                 self.assertEqual(len(full["lowReadabilityCritical"]), 42)
                 self.assertEqual(full["missingOrFallback"][:60], health["missingOrFallback"])
                 self.assertEqual(full["lowReadabilityCritical"][:40], health["lowReadabilityCritical"])
+                # Legacy reports capped the list at 40 without storing the full count.
+                legacy = idx._meta("decompileHealth")
+                legacy.pop("lowReadabilityCriticalCount")
+                summary = idx._health_summary() if fast else idx.get_game_brain()["decompileHealth"]
+                self.assertEqual(summary["lowReadabilityCritical"], 42)
+                scope = idx.get_decompile_health("Critical41", limit=1)["filterScope"]
+                self.assertEqual(scope["lowReadabilityCriticalTotal"], 42)
+                incomplete = {**legacy, "perScript": dict(legacy["perScript"])}
+                incomplete["perScript"].pop("c41")
+                self.assertIsNone(idx._critical_total(incomplete))
                 if fast:
                     self.assertFalse(idx._full_loaded)
             finally:
