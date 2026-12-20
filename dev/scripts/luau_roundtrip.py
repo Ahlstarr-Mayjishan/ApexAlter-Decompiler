@@ -1748,6 +1748,30 @@ def _manifest_identity(rec: dict) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("ascii")).hexdigest()
 
 
+def _export_candidates(root, rec, bc_path, alts, alt_names):
+    candidates: list[tuple[str, bytes]] = []
+    src = _inside(root, rec.get("sourceFile"))
+    if src is not None:
+        primary = rec.get("decompiler")
+        if not isinstance(primary, str) or not primary:
+            primary = "potassium"
+        while primary in alt_names:
+            primary = "primary:" + primary
+        candidates.append((primary, src.read_bytes()))
+    candidates.extend(_alt_sources(alts, bc_path.stem))
+    return src, candidates
+
+
+def _scored_content(raw, src, candidates, merged_source):
+    # Distinguish a primary file from an alternative with the same label.
+    return {
+        "bytecode": hashlib.sha256(raw).hexdigest(),
+        "primary": src is not None,
+        "candidates": [[name, hashlib.sha256(data).hexdigest()] for name, data in candidates],
+        "merged": hashlib.sha256(merged_source).hexdigest() if merged_source is not None else None,
+    }
+
+
 def score_export(
     root: Path, compiler: Path, alts: list[tuple[str, Path]], progress=None, merge: bool = False
 ) -> tuple[dict, dict[int, bytes]]:
@@ -1762,25 +1786,18 @@ def score_export(
             totals["noBytecode"] += 1
             continue
         try:
-            orig = parse(bc_path.read_bytes(), roblox_encoded=rec.get("bytecodeRobloxEncoded", True))
+            raw = bc_path.read_bytes()
+            orig = parse(raw, roblox_encoded=rec.get("bytecodeRobloxEncoded", True))
         except DecodeError:
             totals["unreadableBytecode"] += 1
             continue
-        candidates: list[tuple[str, bytes]] = []
-        src = _inside(root, rec.get("sourceFile"))
-        if src is not None:
-            primary = rec.get("decompiler")
-            if not isinstance(primary, str) or not primary:
-                primary = "potassium"
-            while primary in alt_names:
-                primary = "primary:" + primary
-            candidates.append((primary, src.read_bytes()))
-        candidates.extend(_alt_sources(alts, bc_path.stem))
+        src, candidates = _export_candidates(root, rec, bc_path, alts, alt_names)
         if not candidates:
             totals["noCandidate"] += 1
             continue
         result = pick(orig, compiler, candidates, merge=merge)
         entry, merged_source = _script_entry(result)
+        entry["scoredContent"] = _scored_content(raw, src, candidates, merged_source)
         entry = {"manifestIndex": n, "manifestIdentity": _manifest_identity(rec),
                  "robloxPath": rec.get("robloxPath"), "bytecodeFile": rec.get("bytecodeFile"),
                  "sourceFile": rec.get("sourceFile"), **entry}  # fmt: skip
@@ -1990,7 +2007,7 @@ def write_best(
     """
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty")
-    _alt_names(alts)
+    alt_names = _alt_names(alts)
     alt_dirs = dict(alts)
     records = _read_manifest(root)
     by_index = {}
@@ -2003,6 +2020,14 @@ def write_best(
             entry.get(k) != records[n].get(k) for k in ("robloxPath", "bytecodeFile", "sourceFile")
         ):
             raise ValueError("Manifest changed after scoring")
+        rec = records[n]
+        bc_path = _inside(root, rec.get("bytecodeFile"))
+        if bc_path is None:
+            raise ValueError("Scored content changed")
+        src, candidates = _export_candidates(root, rec, bc_path, alts, alt_names)
+        current = _scored_content(bc_path.read_bytes(), src, candidates, (merged or {}).get(n))
+        if entry.get("scoredContent") != current:
+            raise ValueError("Scored content changed")
     reserved = {Path(r[k]) for r in records for k in ("sourceFile", "bytecodeFile") if isinstance(r.get(k), str)}
     suffixes = Counter()
 
@@ -2340,7 +2365,11 @@ def _run_scoring(args: argparse.Namespace, compiler: Path) -> int:
     if not report["scripts"] and report["totals"].get("noBytecode"):
         print("no script kept its bytecode: export again with DumpBytecodeAlways = true")
     if args.write_best:
-        changed = write_best(args.root, report, alts, args.write_best, merged)
+        try:
+            changed = write_best(args.root, report, alts, args.write_best, merged)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
         print(f"wrote {args.write_best} ({changed} scripts switched to another decompiler)")
     return 0
 

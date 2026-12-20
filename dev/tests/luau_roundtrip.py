@@ -9,6 +9,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import hashlib
 import shutil
 import struct
 import sys
@@ -588,6 +589,8 @@ class ExportFolder(unittest.TestCase):
             entry["merged"] = {"base": "primary", "swapped": {"alt": 1}}
         out = self.tmp / "best"
         merged = {0: b"return 1", 1: b"return 2"}
+        for entry in report["scripts"]:
+            entry["scoredContent"]["merged"] = hashlib.sha256(merged[entry["manifestIndex"]]).hexdigest()
         self.assertEqual(rt.write_best(self.export, report, [], out, merged), 2)
         rows = rt._read_manifest(out)
         self.assertEqual([(out / r["sourceFile"]).read_bytes() for r in rows], list(merged.values()))
@@ -595,6 +598,22 @@ class ExportFolder(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Manifest changed"):
             rt.write_best(self.export, report, [], self.tmp / "stale", merged)
         self.assertFalse((self.tmp / "stale").exists())
+
+    def test_write_best_rejects_content_drift_before_creating_output(self):
+        alts = [("tovek", self.alt)]
+        report, merged = rt.score_export(self.export, Path("stub"), alts)
+        for i, path in enumerate((self.export / "bytecode/abc.bin", self.export / "sources/abc.luau",
+                                  self.alt / "abc.luau")):
+            original = path.read_bytes()
+            path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            out = self.tmp / f"changed-{i}"
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, "content changed"):
+                rt.write_best(self.export, report, alts, out, merged)
+            path.write_bytes(original)
+        self.assertFalse(any(self.tmp.glob("changed-*")))
+        with self.assertRaisesRegex(ValueError, "content changed"):
+            rt.write_best(self.export, report, alts, self.tmp / "injected", {0: b"return 3"})
+        self.assertEqual(rt.write_best(self.export, report, alts, self.tmp / "clean", merged), 1)
 
     def test_write_best_rejects_identity_drift_and_duplicate_positions(self):
         path = self.export / "manifest.partial.jsonl"
@@ -632,6 +651,7 @@ class ExportFolder(unittest.TestCase):
         report, _ = rt.score_export(self.export, Path("stub"), [])
         report["scripts"][0]["merged"] = {"base": "primary", "swapped": {"alt": 1}}
         out = self.tmp / "best"
+        report["scripts"][0]["scoredContent"]["merged"] = hashlib.sha256(b"return 2").hexdigest()
         self.assertEqual(rt.write_best(self.export, report, [], out, {0: b"return 2"}), 1)
         first, second = rt._read_manifest(out)
         self.assertEqual((out / first["sourceFile"]).read_bytes(), b"return 2")
