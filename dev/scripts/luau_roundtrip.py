@@ -1970,12 +1970,19 @@ def regression_report(before: dict, after: dict) -> dict:
             paired += 1
             delta += y - x
             kind = "regressed" if y < x else "improved" if y > x else "unchanged"
-            prior, current = left["functionScores"], right["functionScores"]
+        # Identical bytecode preserves prototype indices even when one run
+        # produced no usable output. Count only known scores on the other side.
+        if kind == "recovered":
+            functions["recovered"] += sum(v is not None for v in right["functionScores"])
+        elif kind in ("lost", "regressed", "improved", "unchanged"):
+            prior = left["functionScores"]
+            current = [None] * len(prior) if kind == "lost" else right["functionScores"]
             if len(prior) != len(current):
                 raise ValueError("Prototype count mismatch for identical bytecode")
             for index, (a, b) in enumerate(zip(prior, current)):
                 if a is None:
-                    functions["missingBoth" if b is None else "recovered"] += 1
+                    if kind != "lost":
+                        functions["missingBoth" if b is None else "recovered"] += 1
                     continue
                 functions["compared"] += 1
                 if b is None or b < a:

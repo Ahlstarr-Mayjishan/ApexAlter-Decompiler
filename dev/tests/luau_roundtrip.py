@@ -496,6 +496,23 @@ class ExportFolder(unittest.TestCase):
             self.assertEqual(rt.main(["regress", *map(str, files)]), 1)
         self.assertEqual(json.loads(buf.getvalue()), result)
 
+    def test_regress_accounts_for_functions_when_script_loses_all_output(self):
+        identity = {"id": "a" * 64, "input": "b" * 64}
+        before = {"cases": [dict(identity, status="scored", score=0.7, functionScores=[1, None, 0.0, 0.8])]}
+        for status in ("noCandidate", "noWinner", "unreadableBytecode"):
+            after = {"cases": [dict(identity, status=status)]}
+            lost = rt.regression_report(before, after)
+            self.assertEqual(lost["paired"], 0)
+            self.assertEqual(lost["counts"], {"lost": 1})
+            fn = lost["functions"]
+            self.assertEqual((fn["compared"], fn["missingBoth"]), (3, 0))
+            self.assertEqual((fn["regressed"], fn["newlyMissing"], fn["exactLost"]), (3, 3, 1))
+            self.assertEqual([ex["index"] for ex in fn["examples"]], [0, 2, 3])
+            self.assertTrue(all(ex["afterScore"] is None for ex in fn["examples"]))
+            self.assertEqual(rt.regression_report(after, before)["functions"]["recovered"], 3)
+            after["cases"][0]["input"] = "c" * 64
+            self.assertEqual(rt.regression_report(before, after)["functions"]["regressed"], 0)
+
     def test_regress_cli_checks_coverage_and_hidden_regressions(self):
         def case(i, score):
             return {"id": f"{i:064x}", "input": "a" * 64, "status": "scored", "score": score, "functionScores": [score]}
