@@ -123,6 +123,7 @@ class ReceiverStateTests(unittest.TestCase):
         self.out.mkdir()
         self.logs = []
         self.builds = []
+        self.diffs = []
         self.original = live.run_exe
         self.addCleanup(lambda: setattr(live, "run_exe", self.original))
         self.now = 100.0
@@ -133,6 +134,7 @@ class ReceiverStateTests(unittest.TestCase):
                 Path(args[3]).mkdir(parents=True)
                 self.builds.append(Path(args[2]))
             elif args[0] == "--diff" and capture is not None:
+                self.diffs.append((args[1].name, args[2].name))
                 live.write_atomic(capture, "REAL DIFF\n")
             return True
 
@@ -153,6 +155,55 @@ class ReceiverStateTests(unittest.TestCase):
 
     def status_file(self):
         return json.loads((self.out / "live-status.json").read_text(encoding="utf-8"))
+
+    def test_restart_skips_unpublished_conversion_for_diff(self):
+        agent = FakeAgent(self.base)
+        self.first_build(agent, self.receiver())
+        (self.out / "gen-000002").mkdir()  # conversion interrupted before publishing status
+        agent.stream(1)
+        self.assertEqual(self.tick(self.receiver())["generation"], 3)
+        self.assertEqual(self.diffs, [("gen-000001", "gen-000003")])
+
+    def test_restart_without_valid_publication_never_guesses_baseline(self):
+        agent = FakeAgent(self.base)
+        self.first_build(agent, self.receiver())
+        live.write_atomic(self.out / "live-status.json", '{"generation":1,"workspace":"../other"}')
+        agent.stream(1)
+        self.assertEqual(self.tick(self.receiver())["generation"], 2)
+        self.assertEqual(self.diffs, [])
+
+    def test_restart_distinguishes_sessions_with_matching_prefixes(self):
+        agent = FakeAgent(self.base)
+        self.first_build(agent, self.receiver())
+        agent.start("aaaaaaaa-2222")
+        agent.stream(2)
+        agent.status("steady")
+        status = self.tick(self.receiver())
+        self.assertEqual(status["session"], "aaaaaaaa")
+        self.assertNotIn(agent.session, json.dumps(status))
+        self.assertEqual(status["reason"], "reset")
+        self.assertEqual(self.diffs, [])
+
+    def test_restart_reads_legacy_session_prefix(self):
+        agent = FakeAgent(self.base)
+        self.first_build(agent, self.receiver())
+        status = self.status_file()
+        status.pop("sessionDigest")
+        live.write_atomic(self.out / "live-status.json", json.dumps(status))
+        agent.stream(1)
+        self.assertEqual(self.tick(self.receiver())["reason"], "update")
+        self.assertEqual(self.diffs, [("gen-000001", "gen-000002")])
+
+    def test_restart_across_sessions_suppresses_diff(self):
+        agent = FakeAgent(self.base)
+        self.first_build(agent, self.receiver())
+        agent.start("bbbbbbbb-2222")
+        agent.stream(2)
+        agent.status("steady")
+        status = self.tick(self.receiver())
+        self.assertEqual(self.diffs, [])
+        self.assertEqual(status["reason"], "reset")
+        self.assertEqual(status["resets"], 1)
 
     def test_duplicate_input_skips_conversion(self):
         agent = FakeAgent(self.base)

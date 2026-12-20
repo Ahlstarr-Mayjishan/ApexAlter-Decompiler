@@ -408,6 +408,10 @@ def write_evidence_overlay(live, out, place_id, session, log=None):
     return rev
 
 
+def session_digest(session):
+    return hashlib.sha256(session.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
 def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None, build_cache=None, follow_base=None):
     stage = out / "_stage"
     fingerprint = {}
@@ -442,12 +446,12 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
         return ABORTED
     if not scripts and not remotes:
         return None
+    published = read_json(out / "live-status.json")
     if build_cache is not None:
         # Only reuse an intact generation published by this receiver. Include folded
         # evidence and metadata, so a repeated journal line cannot hide a real change.
         for filename in ("manifest.json", "manifest.partial.jsonl", "remotes.partial.jsonl", "live-evidence.json"):
             fingerprint[filename] = hashlib.sha256((stage / filename).read_bytes()).digest()
-        published = read_json(out / "live-status.json")
         previous_name = build_cache.get("workspace")
         if (not suppress_diff and previous_name and published.get("workspace") == previous_name
                 and (out / previous_name).is_dir() and published.get("evidenceRev") == published.get("evidenceFolded")
@@ -471,10 +475,15 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
             shutil.copyfile(snapshot, target / "live-evidence.json")  # reproducible --reindex of this generation
         except OSError:
             pass
-    previous = out / f"gen-{number - 1:06d}"
+    # A crash may leave a higher numbered directory that readers never saw.
+    # Use disk order for allocation only. Never follow an arbitrary status path.
+    prior = published.get("generation")
+    previous = None
+    if type(prior) is int and 0 < prior < number and published.get("workspace") == f"gen-{prior:06d}":
+        previous = out / f"gen-{prior:06d}"
     pending_diff = target / ".live-diff.pending"
     has_diff = False
-    compare = not suppress_diff and previous.is_dir()
+    compare = not suppress_diff and previous is not None and previous.is_dir()
     if compare:
         # Keep the published diff intact until the slow subprocess has finished.
         has_diff = run_exe(exe, ["--diff", previous, target, "--md"], log, capture=pending_diff)
@@ -483,6 +492,7 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     # Deterministic session facts for the MCP / TUI (no timestamps): short session id, place, reset count, why this generation exists.
     if session:
         status["session"] = str(session)[:8]
+        status["sessionDigest"] = session_digest(str(session))
     if place_id is not None:
         status["placeId"] = place_id
     status["resets"] = resets
@@ -647,6 +657,17 @@ class LiveReceiver:
         size = current[0][0] if current[0] else -1
         shrank = self.prev_size is not None and size >= 0 and size < self.prev_size
         changed_session = session is not None and self.session is not None and session != self.session
+        # A fresh receiver has no in-memory identity. Compare against the
+        # published session and place before choosing a diff baseline.
+        if self.seen is None and not self.pending_reset:
+            published = read_json(self.out / "live-status.json")
+            old_session, old_place = published.get("session"), published.get("placeId")
+            # Older publications only have the display prefix.
+            digest = published.get("sessionDigest")
+            same_session = (session_digest(session) == digest if digest and session
+                            else old_session == (session or "")[:8])
+            if (old_session and not same_session) or (old_place is not None and old_place != place):
+                self._begin_reset(now, "published session or place changed")
         if changed_session or shrank:
             self._begin_reset(now, f"new session {str(session)[:8]}" if changed_session else "manifest shrank")
         elif place is not None and place != self.place_id and self.seen is not None:
