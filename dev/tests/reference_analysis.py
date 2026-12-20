@@ -967,6 +967,16 @@ return {}
         for fast in (True, False):
             idx = GameRefIndex(self.fixture.root, fast=fast)
             try:
+                from potassium_ref_query_pkg.mcp import _dispatch_tool
+                result = _dispatch_tool(idx, "search", {"mode": "text", "query": "Damage = ", "limit": 4})
+                matches = result["matches"]
+                self.assertEqual([m["script"] for m in matches],
+                                 [nodes["template"]["logicalPath"]] * 3 + [nodes["variant"]["logicalPath"]])
+                self.assertEqual(matches[0]["runtimeClones"], 2)
+                self.assertNotIn("runtimeClones", matches[-1])
+                self.assertEqual(idx.search_scripts(r"Damage = 1[01]")["count"], 6)
+                if fast:
+                    self.assertFalse(idx._full_loaded)
                 copy = idx.read_script_lines("copy2", 2, 3)
                 self.assertEqual(copy["logicalPath"], nodes["copy2"]["logicalPath"])
                 self.assertEqual(copy["content"], idx.read_script_lines("template", 2, 3)["content"])
@@ -977,6 +987,10 @@ return {}
                 self.assertEqual(idx.get_script_dossier("template")["runtimeClones"], 2)
                 self.assertEqual(idx.get_script_dossier("copy1")["runtimeCloneOf"], "template")
                 self.assertNotIn("runtimeClones", idx.get_script_dossier("variant"))
+                if not fast:
+                    idx.nodes["copy1"]["runtimeCloneOf"] = "absent"
+                    idx.nodes["copy2"]["readableFile"] = nodes["variant"]["readableFile"]
+                    self.assertEqual(idx.search_scripts("Damage = ")["count"], 12)
             finally:
                 if idx._db is not None:
                     idx._db.close()

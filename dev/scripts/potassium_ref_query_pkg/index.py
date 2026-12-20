@@ -1529,17 +1529,28 @@ class GameRefIndex:
         lit_ci = literal and ignore_case and pattern.isascii()
         lit_cs = literal and not ignore_case
         needle_l = pattern.lower()
-        use_db =self._db is not None and not self._full_loaded
+        use_db = self._db is not None and not self._full_loaded
         if use_db:
-            rows = self._db.execute("SELECT id, node_json FROM scripts").fetchall()
+            rows = self._db.execute("SELECT id, node_json, readable FROM scripts").fetchall()
             rows.sort(key=lambda r: r[0])
-            entries = ((sid, json.loads(nj)) for sid, nj in rows)
+            readable_by_id = {sid: rel for sid, _, rel in rows}
+            entries = ((sid, json.loads(nj)) for sid, nj, _ in rows)
         else:
             entries = ((sid, self.nodes.get(sid)) for sid in sorted(self.scripts))
         for sid, node in entries:
             if not node or node.get("sourceMissing"):
                 continue
             rel = node.get("readableFile")
+            # Older exports can keep separate readable files for runtime clones.
+            owner = node.get("runtimeCloneOf")
+            if owner and rel:
+                if use_db:
+                    owner_rel = readable_by_id.get(owner)
+                else:
+                    owner_node = self.nodes.get(owner) if owner in self.scripts else None
+                    owner_rel = (owner_node or {}).get("readableFile")
+                if rel == owner_rel:
+                    continue
             path = ok_paths.get(rel)  # validated + existing earlier; the index is immutable per generation
             if path is None:
                 path = self._safe_readable_path(rel)
@@ -1547,7 +1558,7 @@ class GameRefIndex:
                     continue
                 if isinstance(rel, str):
                     ok_paths[rel] = path
-            text, lowered =self._read_text_cached(path, want_lower=lit_ci)
+            text, lowered = self._read_text_cached(path, want_lower=lit_ci)
             # Literal-pattern prefilters only ever skip files that cannot match (rx still confirms every hit).
             if lit_ci and lowered is not None and needle_l not in lowered:
                 continue
@@ -1574,6 +1585,8 @@ class GameRefIndex:
                         "requiresCount": len(an.get("requires", [])),
                         "remotesCount": len(an.get("remotes", [])),
                     })
+                    if node.get("runtimeClones"):
+                        hits[-1]["runtimeClones"] = node["runtimeClones"]
                     if len(hits) >= limit:
                         return {"pattern": pattern, "truncated": True, "count": len(hits), "matches": hits}
         return {"pattern": pattern, "truncated": False, "count": len(hits), "matches": hits}
