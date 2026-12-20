@@ -3114,6 +3114,31 @@ return Sched
             if fast._db:
                 fast._db.close()
 
+    def test_source_line_numbers_ignore_unicode_separators_inside_strings(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        source = 'local label = "a\u2028b\u2029c\x85d"\nreturn {\n    Label = label,\n}\n'
+        self.fixture.add("original", "Labels", "specials", source)
+        self.fixture.add("duplicate", "Labels", "world", source)
+        self.fixture.write().graph()
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                hits = idx.search_scripts("Label = label")["matches"]
+                self.assertTrue(hits)
+                self.assertEqual({hit["line"] for hit in hits}, {3})
+                for sid in ("original", "duplicate"):
+                    self.assertEqual(idx.inspect_data_table(sid)["entries"][0]["line"], 3)
+                    self.assertIn("Label = label", idx._read_lines_light(sid, 3, 3)["text"])
+                    result = idx.read_script_lines(sid, 1, 3)
+                    self.assertEqual(result["totalLines"], 4)
+                    self.assertIn(source.partition("\n")[0], result["content"])
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
     def test_search_line_boundaries(self):
         if str(ROOT / "scripts") not in sys.path:
             sys.path.insert(0, str(ROOT / "scripts"))

@@ -646,6 +646,14 @@ def _resolve_ref_dir(workspace: str | Path) -> Path:
     return ref.resolve(strict=True)
 
 
+def _source_lines(text: str) -> list[str]:
+    """Match analyzer lines after universal newline decoding, keeping Unicode separators inside literals."""
+    rows = text.split("\n")
+    if not rows[-1]:
+        rows.pop()
+    return rows
+
+
 class GameRefIndex:
     """Read-only index over _ref/graph.json + _ref/query.sqlite and _ref/readable/."""
 
@@ -1556,7 +1564,7 @@ class GameRefIndex:
             # A regex can match an isolated line and fail on the whole file.
             if literal and not rx.search(text):
                 continue
-            lines = text.splitlines()
+            lines = _source_lines(text)
             body = lines[self.header_lines:]
             an = None
             for idx, line in enumerate(body, 1):
@@ -1587,7 +1595,7 @@ class GameRefIndex:
         path = self._safe_readable_path(node.get("readableFile"))
         if path is None:
             return {"query": script_query, "found": False, "error": "Readable file unavailable"}
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _source_lines(path.read_text(encoding="utf-8", errors="replace"))
         body = lines[self.header_lines:]
         total = len(body)
         start = max(1, int(start_line))
@@ -1731,7 +1739,7 @@ class GameRefIndex:
         path = self._safe_readable_path(node.get("readableFile"))
         if path is None:
             return {"query": script_query, "found": False, "error": "Readable file unavailable"}
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _source_lines(path.read_text(encoding="utf-8", errors="replace"))
         body = lines[self.header_lines:]
         kf = key_filter.strip().lower()
         lim = max(1, min(int(limit), 80))
@@ -1923,7 +1931,7 @@ class GameRefIndex:
         fn_outline = []
         path = self._safe_readable_path(node.get("readableFile"))
         if path is not None:
-            body = path.read_text(encoding="utf-8", errors="replace").splitlines()[self.header_lines:]
+            body = _source_lines(path.read_text(encoding="utf-8", errors="replace"))[self.header_lines:]
             fn_re = re.compile(r"^\s*(?:local\s+)?function\s+([A-Za-z_][A-Za-z0-9_.:]*)\s*\(([^)\r\n]{0,100})\)")
             for idx, line in enumerate(body, 1):
                 m = fn_re.match(line)
@@ -2202,7 +2210,7 @@ class GameRefIndex:
             return None
         offsets = self._line_offsets(path)
         if offsets is None:
-            body = path.read_text(encoding="utf-8", errors="replace").splitlines()[self.header_lines:]
+            body = _source_lines(path.read_text(encoding="utf-8", errors="replace"))[self.header_lines:]
             total = len(body)
             s = max(1, int(start))
             e = min(total, max(s, min(int(end), s + MAX_SLICE_LINES - 1)))
@@ -2228,10 +2236,8 @@ class GameRefIndex:
         text = "\n".join(f"{ln:5d}: {rows[ln - s][:200]}" for ln in range(s, e + 1))
         return {"script": node["logicalPath"], "startLine": s, "endLine": e, "text": text}
 
-    _ODD_BREAKS = (b"\x0b", b"\x0c", b"\x1c", b"\x1d", b"\x1e", b"\xc2\x85", b"\xe2\x80\xa8", b"\xe2\x80\xa9")
-
     def _line_offsets(self, path: Path):
-        """Cached byte offsets of line starts (plus EOF); None when str.splitlines semantics differ from '\\n' splitting."""
+        """Cache line starts for LF/CRLF files. Bare CR uses universal newline decoding."""
         cache = self.__dict__.setdefault("_line_offset_cache", collections.OrderedDict())
         try:
             st = path.stat()
@@ -2243,7 +2249,7 @@ class GameRefIndex:
             return cache[key]
         data = path.read_bytes()
         offsets = None
-        if data.count(b"\r") == data.count(b"\r\n") and not any(b in data for b in self._ODD_BREAKS):
+        if data.count(b"\r") == data.count(b"\r\n"):
             parts = data.split(b"\n")
             if parts and parts[-1] == b"":
                 parts.pop()
