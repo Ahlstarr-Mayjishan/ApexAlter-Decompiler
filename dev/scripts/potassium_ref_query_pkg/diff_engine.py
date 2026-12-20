@@ -10,6 +10,7 @@ Compares two converted Roblox Rojo workspaces semantically instead of raw file h
 """
 from __future__ import annotations
 from collections import Counter, defaultdict
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -148,7 +149,7 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
         scripts = graph.get("scripts", {})
         return [n for n in graph["nodes"] if n["id"] in scripts or n.get("readableFile")]
 
-    def hash_rows(ref, nodes):
+    def hash_rows(ref, nodes, graph):
         # A partial or mismatched sidecar would turn missing rows into false churn.
         try:
             data = json.loads((ref / "hashes.json").read_bytes())
@@ -167,10 +168,16 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
             sha = row.get("sha256")
             if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha):
                 return None
+        if "scriptHashesDigest" in graph:
+            # Standalone query package mirrors graph.script_hashes_digest.
+            pairs = sorted((row["id"], row["sha256"]) for row in rows)
+            digest = hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("ascii")).hexdigest()
+            if digest != graph["scriptHashesDigest"]:
+                return None
         return rows
 
     old_nodes, new_nodes = graph_rows(old_g), graph_rows(new_g)
-    old_rows, new_rows = hash_rows(old_ref, old_nodes), hash_rows(new_ref, new_nodes)
+    old_rows, new_rows = hash_rows(old_ref, old_nodes, old_g), hash_rows(new_ref, new_nodes, new_g)
     hashed = old_rows is not None and new_rows is not None
     if not hashed:
         old_rows, new_rows = old_nodes, new_nodes

@@ -1215,6 +1215,20 @@ return {}
             self.assertEqual(diff["scripts"]["comparison"], "paths-only")
             self.assertIn("modifications unknown", diff["markdown"])
 
+    def test_script_churn_stale_hashes_same_paths(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces
+        old = self.fixture
+        new = Fixture(self.base / "new")
+        for ws, value in ((old, 1), (new, 2)):
+            ws.add("same", "Shared", "specials", f"return {value}")
+            ws.write().graph()
+        self.assertEqual(semantic_diff_workspaces(old.root, new.root)["summary"]["scriptsModified"], 1)
+        (new.root / "_ref/hashes.json").write_bytes((old.root / "_ref/hashes.json").read_bytes())
+        diff = semantic_diff_workspaces(old.root, new.root)
+        self.assertEqual(diff["scripts"]["comparison"], "paths-only")
+        with self.assertRaisesRegex(ref.RefError, "do not match"):
+            old.graph(previous=new.root)
+
     def test_script_churn_incomplete_hashes(self):
         from potassium_ref_query_pkg.index import GameRefIndex
         old = self.fixture
