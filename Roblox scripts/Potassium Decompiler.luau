@@ -1207,6 +1207,68 @@ local function privacySource(text)
 	table.insert(out, text:sub(cursor))
 	return table.concat(out)
 end
+-- The in-game decompiler emits `p: function` / `p: function?`, which Luau rejects as a type annotation. In code spans
+-- only (never strings, long strings, backtick text or comments), `: function` that is not followed by `(` becomes
+-- `: (...any) -> ...any` (`function?` becomes `((...any) -> ...any)?`). One linear pass; returns the text and the count.
+local FUNCTION_TYPE = "(...any) -> ...any"
+local function fixFunctionTypeAnnotations(text)
+	if type(text) ~= "string" or not text:find(":%s*function") then
+		return text, 0
+	end
+	local ranges = {}
+	scanLiterals(text, ranges)
+	table.sort(ranges, function(a, b)
+		return a[1] < b[1]
+	end)
+	local out, cursor, fixes = {}, 1, 0
+	local function fixCode(first, last)
+		if last < first then
+			return
+		end
+		local code = text:sub(first, last)
+		if not code:find(":%s*function") then
+			table.insert(out, code)
+			return
+		end
+		local pos, copied = 1, 1
+		while true do
+			local _, e = code:find(":%s*function", pos)
+			if e == nil then
+				break
+			end
+			pos = e + 1
+			if not code:find("^[%w_]", e + 1) then
+				local nextAt = code:find("[^%s]", e + 1)
+				if nextAt == nil or code:sub(nextAt, nextAt) ~= "(" then
+					table.insert(out, code:sub(copied, e - 8))
+					if code:sub(e + 1, e + 1) == "?" then
+						table.insert(out, "(" .. FUNCTION_TYPE .. ")?")
+						pos = e + 2
+					else
+						table.insert(out, FUNCTION_TYPE)
+					end
+					copied = pos
+					fixes += 1
+				end
+			end
+		end
+		table.insert(out, code:sub(copied))
+		privacyMaybeYield()
+	end
+	for _, range in ipairs(ranges) do
+		local first, last = range[1], range[2]
+		if first >= cursor and last >= first then
+			fixCode(cursor, first - 1)
+			table.insert(out, text:sub(first, last))
+			cursor = last + 1
+		end
+	end
+	fixCode(cursor, #text)
+	if fixes == 0 then
+		return text, 0
+	end
+	return table.concat(out), fixes
+end
 -- Table keys and similar identifiers: Player instances map to their label, strings go through privacyText.
 local function privacyKeyText(key, maxBytes)
 	if typeof(key) == "Instance" then
@@ -1674,6 +1736,8 @@ local function collect(outputDirectory)
 		cacheHits = 0,
 		-- Sources taken from an earlier run's file by bytecode hash (ReuseSources); also counted in decompiled.
 		reusedSources = 0,
+		-- `: function` annotations the decompiler emitted that were rewritten to a valid function type.
+		typeAnnotationFixes = 0,
 		-- Parse check (loadstring compile, never executed), counted per script that has source.
 		parseChecked = 0,
 		parseFailed = 0,
@@ -2099,6 +2163,12 @@ local function collect(outputDirectory)
 		end
 		local parseOk, parseError
 		if source then
+			if method == "decompiled" then
+				-- fresh and reused decompiler output only; readable and cached sources are already final
+				local fixes
+				source, fixes = fixFunctionTypeAnnotations(source)
+				stats.typeAnnotationFixes += fixes
+			end
 			source = privacySource(source)
 			if method == "decompiled" and not node.reused then
 				writeReusedSource(hash, source)

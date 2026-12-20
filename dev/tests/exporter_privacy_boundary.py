@@ -146,6 +146,53 @@ def parity_block():
     ]
     return "\n".join(lines) + "\n"
 
+# `: function` is not a valid Luau type; the exporter rewrites it in code spans only.
+# (input, expected output, rewrite count); expected None means the input must stay byte-identical.
+FN = "(...any) -> ...any"
+FUNCTION_TYPE_CASES = [
+    ("local function f(p6: table, p7: string, p8: function) end", "local function f(p6: table, p7: string, p8: " + FN + ") end", 1),
+    ("local function f(p: function?) end", "local function f(p: (" + FN + ")?) end", 1),
+    ("local x: function = print", "local x: " + FN + " = print", 1),
+    ("local y = print :: function", "local y = print :: " + FN, 1),
+    ("local t: { f: function } = {}", "local t: { f: " + FN + " } = {}", 1),
+    ("local function f(a: function, b: function?, c:function) end", "local function f(a: " + FN + ", b: (" + FN + ")?, c:" + FN + ") end", 3),
+    ("local function f(a:\tfunction\n) end", "local function f(a:\t" + FN + "\n) end", 1),
+    ("local function f(p: function) return `{p}: function` end", "local function f(p: " + FN + ") return `{p}: function` end", 1),
+    ("local function f(p: function) return `{(function(q: function) end)}: function` end", "local function f(p: " + FN + ") return `{(function(q: " + FN + ") end)}: function` end", 2),
+    ("local f = function() end", None, 0), ("local f = function () end", None, 0),
+    ("local a = {} function a:b() end", None, 0), ("local t = {} local z = t.function_x", None, 0),
+    ('local s = "p: function"', None, 0), ("local s = 'p: function'", None, 0), ("-- p: function\n", None, 0),
+    ("--[[ p: function ]]", None, 0), ("local s = [[ : function ]]", None, 0), ("local s = [==[ : function ]==]", None, 0),
+    ("local x = `{1}: function`", None, 0), ("type functionType = number local x: functionType", None, 0),
+    ("local x: function_x", None, 0), ("local f = {g = function(a) end}", None, 0),
+]
+
+
+def function_type_block():
+    rows = ["cases[#cases + 1] = { %s, %s, %d }" % (lua_str(a), lua_str(a if b is None else b), n) for a, b, n in FUNCTION_TYPE_CASES]
+    return "local cases = {}\n" + "\n".join(rows) + "\n" + r'''
+for index, case in ipairs(cases) do
+	local got, fixes = fixFunctionTypeAnnotations(case[1])
+	assert(got == case[2], string.format("function type case %d: input %q expected %q got %q", index, case[1], case[2], got))
+	assert(fixes == case[3], string.format("function type case %d: fixes %d expected %d", index, fixes, case[3]))
+	if case[1] ~= case[2] then
+		-- the original is rejected by Luau, the rewrite must compile
+		assert(select(2, loadstring(case[1])) ~= nil, "original compiles: " .. case[1])
+		local fn, err = loadstring(case[2])
+		assert(fn ~= nil, string.format("rewritten case %d does not compile: %s", index, tostring(err)))
+	end
+end
+-- large input: linear, and no `: function` is left in code
+local big = string.rep("local function f(a: function, b: function?) end -- x: function\n", 60000)
+local started = os.clock()
+local out, n = fixFunctionTypeAnnotations(big)
+assert(n == 120000, n)
+assert(not out:find("a: function", 1, true))
+assert(os.clock() - started < 30, "too slow")
+print("EXPORTER_FNTYPE_OK")
+'''
+
+
 HEAD = r'''
 function property(obj, key) return obj[key] end
 local realTask = task
@@ -209,6 +256,17 @@ class ExporterPrivacyBoundary(unittest.TestCase):
             path.write_text(HEAD + block + parity_block(), encoding="utf-8")
             r = subprocess.run([luau, str(path)], capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertIn("EXPORTER_PARITY_OK", r.stdout, r.stdout + r.stderr)
+
+    def test_function_type_annotation_fix_under_luau(self):
+        luau = shutil.which("luau")
+        if not luau:
+            self.skipTest("luau CLI not installed")
+        block = privacy_block(LUAU.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "t.luau"
+            path.write_text(HEAD + block + function_type_block(), encoding="utf-8")
+            r = subprocess.run([luau, str(path)], capture_output=True, text=True, encoding="utf-8", timeout=120)
+        self.assertIn("EXPORTER_FNTYPE_OK", r.stdout, r.stdout + r.stderr)
 
     def test_userid_backslash_boundary_under_luau(self):
         luau = shutil.which("luau")
