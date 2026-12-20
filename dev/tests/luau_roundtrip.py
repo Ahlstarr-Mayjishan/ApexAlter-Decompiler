@@ -674,6 +674,49 @@ class Ensemble(unittest.TestCase):
         first["functions"][0]["score"] = -1
         self.assertNotEqual(second["functions"][0]["score"], -1)
 
+    def test_partial_check_keeps_score_and_exposes_only_failure_category(self):
+        from collections import Counter
+        from unittest.mock import patch
+
+        binary = self.by_source[self.inverted]
+        for failure, category in (((None, "compile-timeout"), "compile-timeout"),
+                                  ((None, "compile-error: private diagnostic"), "compile-error"),
+                                  ((b"bad", None), "unreadable-bytecode")):
+            with patch.object(rt, "compile_source", side_effect=[(binary, None), failure]):
+                picked = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted)])
+            row = picked["candidates"][0]
+            self.assertNotIn("error", row)
+            self.assertGreater(row["score"], 0)
+            expected = {"reason": category, "failedOptLevel": rt.OPT_LEVELS[1]}
+            self.assertEqual(row["partialCheck"], expected)
+            entry, _ = rt._script_entry(picked)
+            self.assertEqual(entry["selectedPartialCheck"], expected)
+            self.assertEqual(entry["candidates"][0]["partialCheck"], expected)
+            self.assertNotIn("private diagnostic", json.dumps(entry))
+            totals = Counter()
+            rt._tally(totals, picked)
+            self.assertEqual(totals["selectedPartial:" + category], 1)
+
+    def test_partial_check_follows_the_accepted_splice(self):
+        from unittest.mock import patch
+
+        check = rt.check_source
+        warning = {"reason": "compile-timeout", "failedOptLevel": rt.OPT_LEVELS[1]}
+        inputs = [("a", self.inverted), ("b", self.swapped)]
+        for partial in (self.inverted, (FIX / "sample.luau").read_bytes()):
+            def marked(orig, compiler, source, **kwargs):
+                result = check(orig, compiler, source, **kwargs)
+                if source == partial:
+                    result["partialCheck"] = warning
+                return result
+
+            with patch.object(rt, "check_source", side_effect=marked):
+                picked = rt.pick(load("sample.bin"), Path("stub"), inputs, merge=True)
+            entry, body = rt._script_entry(picked)
+            self.assertEqual(body, (FIX / "sample.luau").read_bytes())
+            self.assertEqual(entry.get("selectedPartialCheck"), warning if partial == body else None)
+            self.assertEqual(entry["merged"].get("partialCheck"), entry.get("selectedPartialCheck"))
+
     def test_failed_or_interrupted_check_does_not_poison_duplicate(self):
         from unittest.mock import patch
 

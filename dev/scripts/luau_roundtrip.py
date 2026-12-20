@@ -28,7 +28,8 @@ Per-function ensemble: every result has a ``functions`` table with, for each
 original function, the winning candidate, its score, the runner-up, the margin,
 which candidates score exactly, and a confidence (high/medium/low/none).
 selectedScore and selectedConfidence describe the actual selected output after
-any swaps. selectedReason explains evidence gaps. These are similarity bands,
+any swaps. selectedReason explains evidence gaps. selectedPartialCheck flags
+an interrupted optimization sweep that still produced a usable score. These are similarity bands,
 not probabilities or proof of equivalent runtime behaviour.
 With ``--merge`` (``pick``, ``export``) or by default (``folder``), the best
 script is patched with each function that another candidate got right: the
@@ -1005,6 +1006,12 @@ def compile_source(compiler: Path, source: bytes, level: int, debug: int = 1) ->
     return out, None
 
 
+def _failure_category(error: str) -> str:
+    """Only stable categories belong in counters and partial-check metadata."""
+    return {"compile-timeout": "compile-timeout", "compile-launch-error": "compile-launch-error",
+            "recompiled bytecode unreadable": "unreadable-bytecode"}.get(error.split(":", 1)[0], "compile-error")
+
+
 def check_source(orig: Chunk, compiler: Path, source: bytes, *, _completed: dict[bytes, dict] | None = None) -> dict:
     """Compile ``source`` at each optimisation level and keep the closest match."""
     best: dict | None = None
@@ -1032,7 +1039,9 @@ def check_source(orig: Chunk, compiler: Path, source: bytes, *, _completed: dict
         return {"score": 0.0, "error": error, "functions": functions, "counts": bucket_counts(functions)}
     # A later optimisation level may have failed after an earlier one scored.
     # Let another candidate retry the full check in that case.
-    if _completed is not None and error is None:
+    if error:
+        best["partialCheck"] = {"reason": _failure_category(error), "failedOptLevel": level}
+    elif _completed is not None:
         _completed[source] = best
     return best
 
@@ -1080,7 +1089,10 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
         out["merged"] = merge_functions(orig, compiler, candidates, results, best, table)
     if best is not None:
         merged = out.get("merged") or {}
-        _annotate_selected(table, merged if merged.get("functions") else results[best])
+        selected = merged if merged.get("functions") else results[best]
+        _annotate_selected(table, selected)
+        if selected.get("partialCheck"):
+            out["selectedPartialCheck"] = selected["partialCheck"]
     return out
 
 
@@ -1136,9 +1148,7 @@ def _annotate_selected(table: list[dict], selected: dict) -> None:
     by_index = {f["index"]: f for f in selected["functions"]}
     error = selected.get("error")
     if error:
-        # Only fixed categories may appear in aggregate counters.
-        failure = {"compile-timeout": "compile-timeout", "compile-launch-error": "compile-launch-error",
-                   "recompiled bytecode unreadable": "unreadable-bytecode"}.get(error.split(":", 1)[0], "compile-error")
+        failure = _failure_category(error)
     for row in table:
         fn = by_index.get(row["index"])
         if error:
@@ -1498,6 +1508,7 @@ def merge_functions(
         **({"noGain": no_gain} if no_gain else {}),
         "counts": current["counts"],
         "functions": current["functions"] if swapped else None,
+        **({"partialCheck": current["partialCheck"]} if swapped and current.get("partialCheck") else {}),
         "source": merged_source,
     }
 
@@ -1599,6 +1610,8 @@ def _tally(totals: Counter, result: dict) -> None:
     totals["best:" + bucket(result["bestScore"] or 0.0)] += 1
     if result.get("pickedBy") == "trust":
         totals["pick:trust"] += 1  # no exact candidate; kept the trusted decompiler's output
+    if result.get("selectedPartialCheck"):
+        totals["selectedPartial:" + result["selectedPartialCheck"]["reason"]] += 1
     for row in result["functions"]:
         totals["fn:total"] += 1
         totals["selectedConfidence:" + row["selectedConfidence"]] += 1
@@ -1643,17 +1656,22 @@ def _script_entry(result: dict, texts: bool = False) -> tuple[dict, bytes | None
                 "score": c["score"],
                 "error": c.get("error"),
                 "optLevel": c.get("optLevel"),
+                **({"partialCheck": c["partialCheck"]} if c.get("partialCheck") else {}),
                 "counts": c["counts"],
                 "functions": c["functions"],
             }
             for c in result["candidates"]
         ],
     }
+    if result.get("selectedPartialCheck"):
+        entry["selectedPartialCheck"] = result["selectedPartialCheck"]
     source = None
     merged = result.get("merged")
     if merged:
         source = merged.get("source")
         entry["merged"] = {k: merged.get(k) for k in ("score", "base", "swapped", "tried", "skipped", "counts", "functions")}
+        if merged.get("partialCheck"):
+            entry["merged"]["partialCheck"] = merged["partialCheck"]
         if merged.get("noGain"):  # source text only when asked (bench diagnosis on public test code)
             entry["merged"]["noGain"] = [n if texts else {k: v for k, v in n.items() if not k.endswith("Text")}
                                          for n in merged["noGain"]]  # fmt: skip
