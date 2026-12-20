@@ -808,6 +808,40 @@ class WithCompiler(unittest.TestCase):
         donor = rt._Layout(donor_text, {1: (0, len(donor_text))}, {1: ["u1"]})
         self.assertEqual(rt._splice(base, donor, 1), "(p) return v1 + p end")
 
+    def test_splice_distinguishes_destination_fields_from_variables(self):
+        base_text = "(p) return v1 end"
+        base = rt._Layout(base_text, {1: (0, len(base_text))}, {1: ["v1"]})
+
+        def splice(text):
+            donor = rt._Layout(text, {1: (0, len(text))}, {1: ["u1"]})
+            return rt._splice(base, donor, 1)
+
+        body = "(p) return {v1 = u1, result = p.v1 + p:v1(u1)} end"
+        wanted = "(p) return {v1 = v1, result = p.v1 + p:v1(v1)} end"
+        self.assertEqual(splice(body), wanted)
+        for name, text in (("u1", body), ("v1", wanted)):
+            source = f"local {name} = 1\nreturn function{text}".encode()
+            binary, err = rt.compile_source(COMPILER, source, 1)
+            self.assertIsNone(err)
+            if name == "u1":
+                orig = rt.parse(binary, roblox_encoded=False)
+            else:
+                self.assertEqual(rt.compare(orig, rt.parse(binary, roblox_encoded=False))["score"], 1)
+        for text in ("(p) return { [v1] = u1 } end", "(p) local v1 = 0 return u1 + v1 end",
+                     "(p) return {v1 = u1, y = v1} end", "(p) return function(v1) return u1 end end"):
+            self.assertIsNone(splice(text), text)
+
+    def test_splice_rejects_implicit_method_self_capture(self):
+        for old, new in (("u1", "self"), ("self", "v1")):
+            for method in ("self", "run"):
+                text = f"(p) function p:{method}() return {old} end return p, {old} end"
+                binary, err = rt.compile_source(COMPILER, f"local {old} = 1\nreturn function{text}".encode(), 1)
+                self.assertIsNone(err)
+                self.assertIsNotNone(binary)
+                donor = rt._Layout(text, {1: (0, len(text))}, {1: [old]})
+                base = rt._Layout(text, {1: (0, len(text))}, {1: [new]})
+                self.assertIsNone(rt._splice(base, donor, 1))
+
     def test_merge_renames_captured_locals_to_the_base_names(self):
         orig_src = b"local count = 0\nlocal step = 2\nlocal function bump(n)\n\tcount = count + n * step\n\treturn count\nend\nreturn bump, step\n"
         base = b"local v1 = 0\nlocal v2 = 2\nlocal function v3(p1)\n    v1 = v1 - p1 * v2\n    return v1\nend\nreturn v3, v2\n"
