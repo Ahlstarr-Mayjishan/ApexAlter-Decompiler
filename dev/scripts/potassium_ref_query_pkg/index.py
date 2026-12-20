@@ -1798,9 +1798,14 @@ class GameRefIndex:
                     if len(entries) >= lim:
                         break
             i += 1
-        # Older capped indexes may contain only the copy, without its template.
+        # Older indexes could fill the 24 slots with copies before the owner.
+        # Only inspect indexed schemas, never scan all nodes or match by name.
         schemas = {s["id"]: s for s in self._meta("dataSchemas", []) or []}
-        schema_rec = schemas.get(node["id"]) or schemas.get(node.get("runtimeCloneOf"))
+        owner = node.get("runtimeCloneOf") or node["id"]
+        schema_rec = schemas.get(node["id"]) or schemas.get(owner)
+        if not schema_rec and schemas:
+            canonical = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+            schema_rec = next((record for sid, record in schemas.items() if canonical.get(sid) == owner), None)
         return {
             "found": True,
             "logicalPath": node["logicalPath"],

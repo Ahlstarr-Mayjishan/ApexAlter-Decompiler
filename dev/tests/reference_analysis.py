@@ -994,6 +994,42 @@ return {}
                 if idx._db is not None:
                     idx._db.close()
 
+    def test_legacy_schema_cap_recovers_owner_and_sibling_from_indexed_copies(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_pkg.fast_index import write_query_sqlite
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        src = "return {\n    A = {\n        Damage = 10,\n    },\n    B = {\n        Damage = 20,\n    },\n}\n"
+        self.fixture.add("original", "ItemData", "specials", src)
+        for i in range(30):
+            self.fixture.add(f"copy{i:02}", "ItemData", "world", src)
+        self.fixture.add("other", "ItemData", "world", src.replace("Damage", "Speed"))
+        graph = self.fixture.write().graph()
+        self.assertCountEqual([s["id"] for s in graph["dataSchemas"]], ["original", "other"])
+        # Older indexes could spend all 24 slots on copies before reaching the owner.
+        nodes = {n["id"]: n for n in graph["nodes"]}
+        schema = next(s for s in graph["dataSchemas"] if s["id"] == "original")
+        graph["dataSchemas"] = [dict(schema, id=sid, logicalPath=nodes[sid]["logicalPath"])
+                                for sid in sorted(graph["dedup"]["canonicalMap"])[:24]]
+        folder = self.fixture.root / "_ref"
+        raw = ref.json_bytes(graph)
+        (folder / "graph.json").write_bytes(raw)
+        write_query_sqlite(folder, graph, raw)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for sid in ("original", "copy00", "copy29", "other"):
+                    result = _dispatch_tool(idx, "get_script", {"view": "data", "query": sid})
+                    self.assertEqual(result["logicalPath"], nodes[sid]["logicalPath"])
+                    self.assertEqual(result["unionSchema"], None if sid == "other" else {"Damage": "number"})
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
     def test_clone_schema_preserves_query_by_copy(self):
         from potassium_ref_query_pkg.index import GameRefIndex
         self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
