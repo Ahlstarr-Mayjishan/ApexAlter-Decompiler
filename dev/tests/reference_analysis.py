@@ -793,6 +793,87 @@ return {}
         # Reassigned and conditional globals MUST remain unresolved.
         self.assertEqual(analysis["requireSites"], 4)
 
+    def test_trace_exact_clone_alias_precedes_fuzzy_neighbors(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        graph = TypedGraph({
+            "nodes": [dict(id=sid, className="ModuleScript", logicalPath="Modules/Copy" + sid)
+                      for sid in ("1", "222", "2220", "333", "3330", "end")],
+            "dedup": {"canonicalMap": {"222": "1", "333": "missing"}},
+            "edges": [dict(kind="require", source="1", target="end", line=9)],
+        })
+        for query in (" 222 ", "modules/copy222"):
+            self.assertEqual(graph.resolve_seeds(query), ["1"])
+            path = graph.find_shortest_path(query, "end")
+            self.assertEqual(path["source"], "Modules/Copy1")
+            self.assertEqual(path["evidence"][0]["scriptId"], "1")
+        for query in ("333", "Modules/Copy333"):
+            self.assertEqual(graph.resolve_seeds(query), [])
+        self.assertEqual(graph.resolve_seeds("2220"), ["2220"])
+        graph.graph["nodes"].append(dict(id="distinct", className="ModuleScript", logicalPath="Modules/Copy222"))
+        collision = TypedGraph(graph.graph)
+        self.assertEqual(collision.resolve_seeds("Modules/Copy222")[0], "distinct")
+        self.assertEqual(collision.resolve_seeds("222"), ["1"])
+
+    def test_trace_ambiguous_runtime_path_requires_explicit_id(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        path = "Workspace/M"
+        data = {
+            "nodes": [dict(id=sid, className="ModuleScript", logicalPath=path if sid.startswith("copy") else sid)
+                      for sid in ("a", "b", "copy1", "copy2", "end")],
+            "dedup": {"canonicalMap": {"copy2": "b", "copy1": "a"}},
+            "edges": [dict(kind="require", source="b", target="end", line=9)],
+        }
+        graph = TypedGraph(data)
+        for result in (graph.find_shortest_path(path, "end"), graph.find_shortest_path("end", path),
+                       graph.render_subgraph(path), graph.analyze_impact(path)):
+            self.assertFalse(result["found"])
+            self.assertEqual(result["candidateIds"], ["a", "b"])
+        self.assertTrue(graph.find_shortest_path("copy2", "end")["found"])
+        self.assertFalse(graph.find_shortest_path("copy1", "end")["found"])
+        data["dedup"]["canonicalMap"]["copy1"] = "b"
+        self.assertTrue(TypedGraph(data).find_shortest_path(path, "end")["found"])
+        data["nodes"].append(dict(id="variant", className="ModuleScript", logicalPath=path))
+        self.assertEqual(TypedGraph(data).analyze_impact(path)["candidateIds"], ["variant", "b"])
+
+    def test_trace_proof_require_diamond(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        graph = TypedGraph({
+            "nodes": [dict(id=sid, className="ModuleScript", logicalPath=sid) for sid in ("a", "b", "base")],
+            "edges": [dict(kind="require", source="a", target="base", line=17),
+                      dict(kind="require", source="b", target="base")],
+        })
+        result = graph.find_shortest_path("a", "b", undirected=True)
+        self.assertFalse(result["usedUndirectedFallback"])
+        self.assertEqual([(step["scriptId"], step["line"], step["reversed"]) for step in result["evidence"]],
+                         [("a", 17, False), ("b", None, True)])
+        self.assertFalse(graph.find_shortest_path("a", "b", max_hops=1)["found"])
+
+    def test_trace_proof_source_lines_and_reverse_walk(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        graph = TypedGraph({
+            "nodes": [dict(id=sid, className=cls, logicalPath=path) for sid, cls, path in (
+                ("writer", "Script", "Writer"), ("reader", "ModuleScript", "Reader"),
+                ("listener", "LocalScript", "Listener"), ("event", "RemoteEvent", "Event"))],
+            "edges": [dict(kind="remote", source="reader", target="event", mode="send", api="Send", line=22),
+                      dict(kind="remote", source="listener", target="event", mode="listen", api="Listen", line=34)],
+            "protocol": [dict(id="event", commands=["OtherSite"])],
+            "stateBus": {"attributes": [dict(key="Ready", writers=[dict(script="writer", line=7)],
+                                              readers=[dict(script="reader", line=14)])]},
+        })
+        forward = graph.find_shortest_path("writer", "listener")
+        self.assertIn("Attribute: Ready --[read]--> Reader:14", forward["steps"][1])
+        self.assertIn("Event --[Listen]--> Listener:34", forward["steps"][3])
+        self.assertNotIn("OtherSite", forward["mermaid"])
+        self.assertEqual([(e["scriptId"], e["line"]) for e in forward["evidence"]],
+                         [("writer", 7), ("reader", 14), ("reader", 22), ("listener", 34)])
+        self.assertFalse(any(e["reversed"] for e in forward["evidence"]))
+        reverse = graph.find_shortest_path("listener", "writer")
+        self.assertTrue(reverse["usedUndirectedFallback"])
+        self.assertTrue(all(e["reversed"] for e in reverse["evidence"]))
+        self.assertEqual([e["walkTo"] for e in reverse["evidence"]], ["event", "reader", "attr:Ready", "writer"])
+        self.assertEqual(graph.find_shortest_path("reader", "reader")["evidence"], [])
+        self.assertEqual(graph.find_shortest_path("writer", "listener"), forward)
+
     def test_cross_module_call_graph_flows_and_spy_log(self):
         self.fixture.add("swingmod", "SwingMod", "specials", "local M = {} function M.DoSwing(v) end return M")
         source = '''local UIS = game:GetService("UserInputService")
@@ -1125,87 +1206,6 @@ return {}
             "ReplicatedStorage/Events/Map/Ping",
         ])
         self.assertEqual(disambig, ["LootObject", "Combat/Ping", "Map/Ping"])
-
-    def test_trace_exact_clone_alias_precedes_fuzzy_neighbors(self):
-        from potassium_ref_query_pkg.graph_ops import TypedGraph
-        graph = TypedGraph({
-            "nodes": [dict(id=sid, className="ModuleScript", logicalPath="Modules/Copy" + sid)
-                      for sid in ("1", "222", "2220", "333", "3330", "end")],
-            "dedup": {"canonicalMap": {"222": "1", "333": "missing"}},
-            "edges": [dict(kind="require", source="1", target="end", line=9)],
-        })
-        for query in (" 222 ", "modules/copy222"):
-            self.assertEqual(graph.resolve_seeds(query), ["1"])
-            path = graph.find_shortest_path(query, "end")
-            self.assertEqual(path["source"], "Modules/Copy1")
-            self.assertEqual(path["evidence"][0]["scriptId"], "1")
-        for query in ("333", "Modules/Copy333"):
-            self.assertEqual(graph.resolve_seeds(query), [])
-        self.assertEqual(graph.resolve_seeds("2220"), ["2220"])
-        graph.graph["nodes"].append(dict(id="distinct", className="ModuleScript", logicalPath="Modules/Copy222"))
-        collision = TypedGraph(graph.graph)
-        self.assertEqual(collision.resolve_seeds("Modules/Copy222")[0], "distinct")
-        self.assertEqual(collision.resolve_seeds("222"), ["1"])
-
-    def test_trace_ambiguous_runtime_path_requires_explicit_id(self):
-        from potassium_ref_query_pkg.graph_ops import TypedGraph
-        path = "Workspace/M"
-        data = {
-            "nodes": [dict(id=sid, className="ModuleScript", logicalPath=path if sid.startswith("copy") else sid)
-                      for sid in ("a", "b", "copy1", "copy2", "end")],
-            "dedup": {"canonicalMap": {"copy2": "b", "copy1": "a"}},
-            "edges": [dict(kind="require", source="b", target="end", line=9)],
-        }
-        graph = TypedGraph(data)
-        for result in (graph.find_shortest_path(path, "end"), graph.find_shortest_path("end", path),
-                       graph.render_subgraph(path), graph.analyze_impact(path)):
-            self.assertFalse(result["found"])
-            self.assertEqual(result["candidateIds"], ["a", "b"])
-        self.assertTrue(graph.find_shortest_path("copy2", "end")["found"])
-        self.assertFalse(graph.find_shortest_path("copy1", "end")["found"])
-        data["dedup"]["canonicalMap"]["copy1"] = "b"
-        self.assertTrue(TypedGraph(data).find_shortest_path(path, "end")["found"])
-        data["nodes"].append(dict(id="variant", className="ModuleScript", logicalPath=path))
-        self.assertEqual(TypedGraph(data).analyze_impact(path)["candidateIds"], ["variant", "b"])
-
-    def test_trace_proof_require_diamond(self):
-        from potassium_ref_query_pkg.graph_ops import TypedGraph
-        graph = TypedGraph({
-            "nodes": [dict(id=sid, className="ModuleScript", logicalPath=sid) for sid in ("a", "b", "base")],
-            "edges": [dict(kind="require", source="a", target="base", line=17),
-                      dict(kind="require", source="b", target="base")],
-        })
-        result = graph.find_shortest_path("a", "b", undirected=True)
-        self.assertFalse(result["usedUndirectedFallback"])
-        self.assertEqual([(step["scriptId"], step["line"], step["reversed"]) for step in result["evidence"]],
-                         [("a", 17, False), ("b", None, True)])
-        self.assertFalse(graph.find_shortest_path("a", "b", max_hops=1)["found"])
-
-    def test_trace_proof_source_lines_and_reverse_walk(self):
-        from potassium_ref_query_pkg.graph_ops import TypedGraph
-        graph = TypedGraph({
-            "nodes": [dict(id=sid, className=cls, logicalPath=path) for sid, cls, path in (
-                ("writer", "Script", "Writer"), ("reader", "ModuleScript", "Reader"),
-                ("listener", "LocalScript", "Listener"), ("event", "RemoteEvent", "Event"))],
-            "edges": [dict(kind="remote", source="reader", target="event", mode="send", api="Send", line=22),
-                      dict(kind="remote", source="listener", target="event", mode="listen", api="Listen", line=34)],
-            "protocol": [dict(id="event", commands=["OtherSite"])],
-            "stateBus": {"attributes": [dict(key="Ready", writers=[dict(script="writer", line=7)],
-                                              readers=[dict(script="reader", line=14)])]},
-        })
-        forward = graph.find_shortest_path("writer", "listener")
-        self.assertIn("Attribute: Ready --[read]--> Reader:14", forward["steps"][1])
-        self.assertIn("Event --[Listen]--> Listener:34", forward["steps"][3])
-        self.assertNotIn("OtherSite", forward["mermaid"])
-        self.assertEqual([(e["scriptId"], e["line"]) for e in forward["evidence"]],
-                         [("writer", 7), ("reader", 14), ("reader", 22), ("listener", 34)])
-        self.assertFalse(any(e["reversed"] for e in forward["evidence"]))
-        reverse = graph.find_shortest_path("listener", "writer")
-        self.assertTrue(reverse["usedUndirectedFallback"])
-        self.assertTrue(all(e["reversed"] for e in reverse["evidence"]))
-        self.assertEqual([e["walkTo"] for e in reverse["evidence"]], ["event", "reader", "attr:Ready", "writer"])
-        self.assertEqual(graph.find_shortest_path("reader", "reader")["evidence"], [])
-        self.assertEqual(graph.find_shortest_path("writer", "listener"), forward)
 
     def test_wave7_ui_map_and_semantic_update_diff(self):
         # Build v1 workspace with StarterGui/ShopGui + ItemDatabase (Katana Damage=55)
