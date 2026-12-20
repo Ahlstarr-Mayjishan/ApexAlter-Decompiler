@@ -11,6 +11,8 @@ The remote map is for understanding a game, not for sending: nothing here builds
 from __future__ import annotations
 import re
 
+from .model import source_lines
+
 MAX_ACTIONS = 400
 MAX_LIST = 8
 
@@ -96,7 +98,7 @@ def _trigger_kind(event: str) -> str:
 
 def _bindings(text: str) -> list[dict]:
     """Every trigger binding in one script with its handler span."""
-    lines = text.splitlines()
+    lines = source_lines(text)
     out = []
     for idx, line in enumerate(lines):
         if "Connect" not in line and "Once" not in line and "BindAction" not in line:
@@ -183,7 +185,7 @@ def build_actions(export, scripts: dict, protocol: list, module_calls: list, clo
     def lines_of(sid):
         if sid not in lines_cache:
             node = nodes.get(sid)
-            lines_cache[sid] = node.text.splitlines() if node is not None and not node.missing and node.text else []
+            lines_cache[sid] = source_lines(node.text) if node is not None and not node.missing and node.text else []
         return lines_cache[sid]
 
     library = sorted(n.id for n in export.scripts if n.id not in clone_set and is_library(n))

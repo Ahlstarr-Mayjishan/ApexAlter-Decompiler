@@ -3114,6 +3114,20 @@ return Sched
             if fast._db:
                 fast._db.close()
 
+    def test_analyzer_keeps_unicode_separators_inside_luau_strings(self):
+        from types import SimpleNamespace
+        from potassium_ref_pkg import actions, data_schemas, semantics
+        source = ('local label = "a\u2028b\u2029c\x85d"\nbutton.Activated:Connect(function()\n'
+                  '    part:SetAttribute("Label", label)\nend)\n')
+        result = semantics.extract_script_semantics(SimpleNamespace(text=source, missing=False))
+        self.assertEqual(result["health"]["lineCount"], 4)
+        self.assertEqual(result["attrOps"][0]["line"], 3)
+        self.assertEqual(actions._bindings(source)[0]["span"], (2, 4))
+        table = 'return {\n    First = {\n        Value = "x\u2028        Fake = 42,\u2028y",\n    },\n}\n'
+        parsed = data_schemas.extract_table_schema(table)
+        self.assertEqual(parsed["unionSchema"], {"Value": "string"})
+        self.assertNotIn("Fake", parsed["samples"][0]["fields"])
+
     def test_source_line_numbers_ignore_unicode_separators_inside_strings(self):
         if str(ROOT / "scripts") not in sys.path:
             sys.path.insert(0, str(ROOT / "scripts"))
