@@ -95,6 +95,8 @@ def write_query_sqlite(stage: Path, graph: dict, graph_bytes: bytes) -> Path:
         ]
         for key in (
             "actionMap",
+            "animationHooks",
+            "keybinds",
             "antiCheat",
             "areas",
             "assetXrefs",

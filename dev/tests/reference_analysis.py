@@ -1991,7 +1991,7 @@ return {}
         self.assertIn("[LIVE]", surf_md)
         self.assertIn("WalkSpeed", surf_md)
         self.assertIn("FieldOfView", surf_md)
-        self.assertIn("KeyCode.F", surf_md)
+        self.assertIn("[KEYBINDS.md](KEYBINDS.md)", surf_md)
         # 3. PROTOCOL.md shows [LIVE-VERIFIED] spy payload types & sample
         proto_md = (ref_dir / "PROTOCOL.md").read_text(encoding="utf-8")
         self.assertIn("LIVE-VERIFIED", proto_md)
@@ -2831,6 +2831,132 @@ return Sched
         md = (self.fixture.root / "_ref/PACKETS.md").read_text(encoding="utf-8")
         self.assertIn("No binary packet codec evidence", md)
 
+
+    def test_keybind_shapes_spans_clones_pages_and_determinism(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.keybinds import build_keybinds, render_keybinds_markdown
+        from potassium_ref_pkg.render import bounded_preview
+        source = '\n'.join([
+            'local function dash() DashRemote:FireServer() end',
+            'cas:BindAction("Dash", dash, false, Enum.KeyCode.Q)',
+            'cas:BindActionAtPriority("Jump", dash, false, 100, Enum.KeyCode.Space)',
+            'cas:BindAction("RbxHidden", dash, false, Enum.KeyCode.X)',
+            'cas:BindAction("FreecamToggle", dash, false, Enum.KeyCode.X)',
+            'cas:BindAction("Mobile", dash, false, Enum.UserInputType.Touch)',
+            'cas:BindAction("Pad", dash, false, Enum.KeyCode.ButtonA)',
+            'uis.InputBegan:Connect(function(input)',
+            '  if input.KeyCode == Enum.KeyCode.E then',
+            '    UseRemote:FireServer()',
+            '    obj:SetAttribute("Active", true)',
+            '  end',
+            'end)',
+            'uis.InputEnded:Connect(function(input) if input.KeyCode == Enum.KeyCode.E then Stop:FireServer() end end)',
+            'x.RegisterKeybind(nil, "Attack", {"M1"}, false, {"Began"}, dash)',
+            '_G.Settings.Keybinds.Interact = Enum.KeyCode.F',
+            'prompt.KeyboardKeyCode = _G.Settings.Keybinds.Interact',
+            'other.KeyboardKeyCode = _G.Settings.Keybinds[v.Action]',
+            'local loose = Enum.KeyCode.Z',
+            'x.GetKeybindDisplayName("Label", {"Z"}, dash)',
+            '-- cas:BindAction("Comment", dash, false, Enum.KeyCode.X)',
+        ])
+        def node(ident, path, text=source):
+            return NS(id=ident, logical=path, missing=False, text=text)
+        canonical = node('a', 'StarterGui/Hud/Combat')
+        export = NS(scripts=[canonical, node('b', 'Players/TestAccount/PlayerGui/Hud/Combat')])
+        table = build_keybinds(export)
+        self.assertEqual(table, build_keybinds(NS(scripts=list(reversed(export.scripts)))))
+        self.assertEqual(table['deviceOnlyCount'], 2)
+        self.assertEqual({r['src'] for r in table['rows']}, {'cas', 'wrap', 'uis', 'setting', 'prompt'})
+        actions = {r['action']: r for r in table['rows']}
+        self.assertEqual(actions['Dash']['keys'], ['Q'])
+        self.assertEqual(actions['Jump']['keys'], ['Space'])
+        self.assertEqual(actions['Attack']['keys'], ['M1'])
+        self.assertEqual(actions['Attack']['state'], 'Began')
+        self.assertEqual(actions['prompt']['keys'], ['F'])
+        self.assertIn('_G.Settings.Keybinds[v.Action]', actions['other']['keys'])
+        self.assertIn('UseRemote:FireServer', actions['InputBegan']['effects'])
+        self.assertIn('attr:Active', actions['InputBegan']['effects'])
+        self.assertNotIn('DashRemote:FireServer', actions['InputBegan']['effects'])
+        self.assertNotIn('RbxHidden', actions)
+        self.assertNotIn('FreecamToggle', actions)
+        self.assertNotIn('Label', actions)
+        self.assertNotIn('Comment', actions)
+        self.assertNotIn('Z', [k for r in table['rows'] for k in r['keys']])
+        main, pages = render_keybinds_markdown(table, bounded_preview)
+        self.assertNotIn('TestAccount', main)
+        self.assertTrue(all(r['path'] == 'StarterGui/Hud/Combat' for r in table['rows']))
+        many = {'rows': [dict(actions['Dash'], action=f'Action{i}') for i in range(600)], 'deviceOnlyCount': 0}
+        output = render_keybinds_markdown(many, bounded_preview)
+        self.assertEqual(output, render_keybinds_markdown(many, bounded_preview))
+        self.assertTrue(output[1])
+        self.assertIn('keybinds/page-1.md', output[0])
+        self.assertEqual(sum(t.count('| cas |') for t in [output[0], *output[1].values()]), 600)
+        self.assertTrue(all(len(t.encode('utf-8')) <= ref.PAGE_BYTES for t in [output[0], *output[1].values()]))
+        empty = build_keybinds(NS(scripts=[]))
+        self.assertEqual(empty, {'rows': [], 'deviceOnlyCount': 0})
+        self.assertIn('No keybinds found', render_keybinds_markdown(empty, bounded_preview)[0])
+
+    def test_keybinds_if_expression_and_unclosed_call(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.keybinds import build_keybinds
+        src = '\n'.join([
+            'local v = if ok then 1 else 2',
+            'cas:BindAction("Dash", function() D:FireServer() end, false, Enum.KeyCode.Q)',
+            'cas:BindAction("Broken", f, false, Enum.KeyCode.R',
+        ])
+        node = NS(id='a', logical='StarterGui/Hud/Combat', missing=False, text=src)
+        rows = {r['action']: r for r in build_keybinds(NS(scripts=[node]))['rows']}
+        self.assertIn('D:FireServer', rows['Dash']['effects'])
+
+    def test_keybinds_page_and_fast_mcp_lookup(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        self.fixture.add('kb', 'Controls', 'specials',
+            'cas:BindAction("Dash", function() Remote:FireServer() end, false, Enum.KeyCode.Q)\n', 'LocalScript')
+        self.fixture.write()
+        graph = self.fixture.graph()
+        self.assertEqual(graph['keybinds']['rows'][0]['keys'], ['Q'])
+        page = (self.fixture.root / '_ref/KEYBINDS.md').read_text(encoding='utf-8')
+        self.assertIn('| Action | Key(s) | State | Handler file:line | Remote/attr | Src |', page)
+        surface = (self.fixture.root / '_ref/INTERACTION-SURFACE.md').read_text(encoding='utf-8')
+        self.assertIn('[KEYBINDS.md](KEYBINDS.md)', surface)
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            out = mcp_mod._dispatch_tool(idx, 'lookup', {'section': 'keybinds', 'query': 'Dash'})
+            self.assertEqual(out['returned'], 1)
+            self.assertFalse(idx._full_loaded)
+        finally:
+            idx._db.close()
+
+    def test_animation_hooks_page_rows_clones_and_mcp(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        src = (
+            'local anim = Instance.new("Animation")\n'
+            'anim.AnimationId = "rbxassetid://123"\n'
+            'local track = animator:LoadAnimation(anim)\n'
+            'track:GetMarkerReachedSignal("Hit"):Connect(function() Remote:FireServer() end)\n'
+            'track.KeyframeReached:Connect(function(name) playSound(name) end)\n'
+            '-- track:GetMarkerReachedSignal("Dead"):Connect(function() end)\n')
+        self.fixture.add("anim_a", "Combat", "specials", src, "LocalScript")
+        self.fixture.add("anim_b", "Clone", "specials", 'loose:GetMarkerReachedSignal("Z"):Connect(onZ)\n', "LocalScript")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        rows = [(h["marker"], h["animation"], h["calls"]) for h in graph["animationHooks"] if h["path"].endswith("Combat")]
+        self.assertEqual(sorted(rows), [("Hit", "rbxassetid://123", "Remote:FireServer"), ("KeyframeReached", "rbxassetid://123", "playSound")])
+        self.assertIn(("Z", "?", "onZ"), [(h["marker"], h["animation"], h["calls"]) for h in graph["animationHooks"]])
+        page = (self.fixture.root / "_ref/ANIMATION-HOOKS.md").read_text(encoding="utf-8")
+        self.assertIn("| Script | Line | Marker | Animation | Calls |", page)
+        self.assertNotIn("Dead", page)
+        self.assertLessEqual(len(page.encode("utf-8")), ref.PAGE_BYTES)
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        out = mcp_mod._dispatch_tool(idx, "lookup", {"section": "animation", "query": "hit"})
+        try:
+            self.assertEqual(out["returned"], 1)
+            self.assertFalse(idx._full_loaded)
+        finally:
+            idx._db.close()
 
     def test_domain_classification_and_anti_cheat_map(self):
         self.fixture.add("ac_client", "Guard", "specials",
@@ -4180,6 +4306,40 @@ class RenderFixTests(unittest.TestCase):
                                           lambda i: "Players/Moonfox/PlayerGui/Guard")
         self.assertNotIn("Moonfox", text)
         self.assertIn("Players/&lt;LocalPlayer&gt;/PlayerGui/Guard", text)
+
+    def test_animation_hooks_clone_normalization_and_budget(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.animhooks import build_animation_hooks, render_animation_hooks_markdown
+        src = 'local t = a:LoadAnimation(x)\nt:GetMarkerReachedSignal("Hit"):Connect(function() R:FireServer() end)\n'
+
+        def node(i, logical, text=src):
+            return NS(id=i, logical=logical, missing=False, text=text)
+
+        hooks = build_animation_hooks(NS(scripts=[node("a", "Players/Moonfox/PlayerGui/Hud/Combat"), node("b", "StarterGui/Hud/Combat")]))
+        self.assertEqual([h["path"] for h in hooks], ["StarterGui/Hud/Combat"])
+        self.assertNotIn("Moonfox", render_animation_hooks_markdown(hooks))
+        self.assertIn("No animation event hooks found", render_animation_hooks_markdown([]))
+        many = build_animation_hooks(NS(scripts=[node(f"s{i}", f"StarterGui/Big/S{i:04d}", src.replace("Hit", f"M{i}")) for i in range(600)]))
+        self.assertEqual(len(many), 600)
+        page = render_animation_hooks_markdown(many)
+        self.assertLessEqual(len(page.encode("utf-8")), ref.PAGE_BYTES)
+        self.assertIn("more hook(s) in graph.json", page)
+
+    def test_animation_hooks_skip_comments_and_find_handler_remote(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.animhooks import build_animation_hooks
+
+        def hooks_for(src):
+            return build_animation_hooks(NS(scripts=[NS(id="s", logical="StarterGui/Hud/Anim", missing=False, text=src)]))
+
+        self.assertEqual(hooks_for('--[[\nt:GetMarkerReachedSignal("Dead"):Connect(function() end)\n]]'), [])
+        self.assertEqual(hooks_for('x=1 -- t:GetMarkerReachedSignal("Dead"):Connect(f)'), [])
+        string_comment = hooks_for('local s="--" t:GetMarkerReachedSignal("A"):Connect(f)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in string_comment], [("A", "f")])
+        nested = hooks_for('t:GetMarkerReachedSignal("H"):Connect(function() pcall(function() x() end) Remote:FireServer() end)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in nested], [("H", "Remote:FireServer")])
+        legend = hooks_for('t:GetMarkerReachedSignal("H"):Connect(function() send(legend) Remote:FireServer() end)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in legend], [("H", "Remote:FireServer")])
 
     def test_state_bus_rows_dedupe_cloned_sites(self):
         from potassium_ref_pkg.render import _dedupe_bus

@@ -624,7 +624,7 @@ def build_interaction_surface(
         "entrypointCount": len(entrypoints),
         "domains": {dom: len(items) for dom, items in sorted(by_domain.items())},
         "entrypoints": entrypoints[:120],
-        "keybinds": keybind_surface[:40],
+        "keybinds": keybind_surface,
         "loops": loop_surface[:50],
         "physicsMutators": _dedupe_physics(physics_mutators, skey),
     }
@@ -639,7 +639,7 @@ def render_interaction_surface_md(surface: dict, max_bytes: int = 9600) -> str:
 
     header = (
         "# AI Action & Control Surface\n\n"
-        f"**{surface.get('entrypointCount', 0)}** C->S actionable remotes · **{len(kbs)}** gameplay keybinds · "
+        f"**{surface.get('entrypointCount', 0)}** C->S actionable remotes · **{surface.get('keybindCount', len(kbs))}** gameplay keybinds · "
         f"**{len(loops)}** frame/tick loops · **{len(phys)}** character/camera physics properties.\n\n"
         "[Game Brain](GAME-BRAIN.md) · [Protocol](PROTOCOL.md) · [State Bus](STATE-BUS.md) · "
         "[World Tree](WORLD-TREE.md) · [UI Tree](UI-TREE.md).\n\n"
@@ -693,25 +693,10 @@ def render_interaction_surface_md(surface: dict, max_bytes: int = 9600) -> str:
             phys_lines.append(f"- **`{pm['property']}`** ({pm['gameplayWriteCount']}W{core_note}, {pm['readCount']}R) — {w_str}")
     sections.append(("## Character, Humanoid & Camera Physics Mutators", phys_lines))
 
-    # 3. Keybinds
-    kb_lines: list[str] = []
-    if not kbs:
-        kb_lines.append("- None detected.")
-    else:
-        for kb in kbs[:12]:
-            parts = []
-            for h in kb["handlers"][:2]:
-                extras = []
-                if h["remotes"]:
-                    extras.append("rem=" + "/".join(h["remotes"][:2]))
-                if h["writesAttrs"]:
-                    extras.append("attr=" + "/".join(h["writesAttrs"][:2]))
-                if h["physicsWrites"]:
-                    extras.append("phys=" + "/".join(h["physicsWrites"][:2]))
-                ext = f" ({'; '.join(extras)})" if extras else ""
-                parts.append(f"[{h['logicalPath'].split('/')[-1]}:{h['line']}]({h['readableFile']}){ext}")
-            kb_lines.append(f"- **`{kb['key']}`** -> " + ", ".join(parts))
-    sections.append(("## Input Keybinds -> Downstream Actions", kb_lines))
+    # 3. Full input table lives on its own budgeted page.
+    sections.append(("## Input Keybinds -> Downstream Actions", [
+        f"{surface.get('keybindCount', len(kbs))} keybind(s): [KEYBINDS.md](KEYBINDS.md)."
+    ]))
 
     # 4. Frame / Tick Loops
     lp_lines: list[str] = []
