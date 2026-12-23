@@ -3083,6 +3083,34 @@ return Sched
             if idx._db:
                 idx._db.close()
 
+    def test_script_id_lookup_preserves_case_priority_and_unicode_in_both_indexes(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        # Independent paths also work on case-insensitive filesystems.
+        for path, sid, parent, value in (("first", "CopyKey", "specials", 1), ("second", "copykey", "world", 2),
+                                         ("third", "M\u00d3D", "world", 3), ("fourth", "CloneKey", "world", 1)):
+            self.fixture.add(path, "Settings", parent, f"return {value}\n")["id"] = sid
+        self.fixture.write().graph()
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                self.assertIn("return 2", idx._read_lines_light("copykey", 1, 1)["text"])
+                for query, expected in (("copykey", ["copykey", "CopyKey"]), ("CopyKey", ["CopyKey", "copykey"]),
+                                        ("COPYKEY", ["CopyKey", "copykey"]), ("m\u00f3d", ["M\u00d3D"]),
+                                        (" clonekey ", ["CloneKey"])):
+                    self.assertEqual([n["id"] for n in idx._match_scripts(query)], expected, (fast, query))
+                    self.assertEqual(idx._match_scripts(query, 1)[0]["id"], expected[0])
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+                result = _dispatch_tool(idx, "get_script", {"view": "lines", "query": "copykey"})
+                self.assertIn("return 2", result["content"])
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
     def test_search_scripts_sqlite_path_matches_full_graph(self):
         if str(ROOT / "scripts") not in sys.path:
             sys.path.insert(0, str(ROOT / "scripts"))
