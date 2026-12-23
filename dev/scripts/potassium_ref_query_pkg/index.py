@@ -667,10 +667,6 @@ class GameRefIndex:
         self._graph: dict = {}
         self._nodes: dict = {}
         self._scripts: dict = {}
-        self._protocol: list = []
-        self._hubs: list = []
-        self._mechanics: dict = {}
-        self._flows: list = []
         self._module_calls: list = []
         self._remotes: list = []
         self._edges_by_remote = collections.defaultdict(list)
@@ -725,7 +721,9 @@ class GameRefIndex:
                 val = json.loads(row[0])
                 self._meta_cache[key] = val
                 return val
-            return default
+            # Older indexes may omit whole sections still present in graph.json.
+            if key not in {"protocol", "hubs", "mechanics", "flows", "stats"}:
+                return default
         self._ensure_full_graph()
         return self._graph.get(key, default)
 
@@ -737,10 +735,6 @@ class GameRefIndex:
         self.header_lines = int(self._graph.get("headerLines", HEADER_LINES))
         self._nodes = {n["id"]: n for n in self._graph.get("nodes", [])}
         self._scripts = self._graph.get("scripts", {})
-        self._protocol = self._graph.get("protocol", [])
-        self._hubs = self._graph.get("hubs", [])
-        self._mechanics = self._graph.get("mechanics", {})
-        self._flows = self._graph.get("flows", [])
         self._module_calls = self._graph.get("moduleCalls", [])
         self._remotes = self._graph.get("remotes", [])
 
@@ -781,8 +775,7 @@ class GameRefIndex:
 
     @property
     def protocol(self) -> list:
-        self._ensure_full_graph()
-        return self._overlay_apply(self._protocol)
+        return self._overlay_apply(self._meta("protocol", []))
 
     # --- live evidence overlay: observed types recorded after this generation was built, applied at query time ---
     def set_overlay(self, overlay: dict | None) -> None:
@@ -889,18 +882,15 @@ class GameRefIndex:
 
     @property
     def hubs(self) -> list:
-        self._ensure_full_graph()
-        return self._hubs
+        return self._meta("hubs", [])
 
     @property
     def mechanics(self) -> dict:
-        self._ensure_full_graph()
-        return self._mechanics
+        return self._meta("mechanics", {})
 
     @property
     def flows(self) -> list:
-        self._ensure_full_graph()
-        return self._flows
+        return self._meta("flows", [])
 
     @property
     def module_calls(self) -> list:
@@ -1109,19 +1099,80 @@ class GameRefIndex:
             "top": [f"{item.get('kind')} {item.get('path')}" for item in changes[:top]],
         }
 
+    @staticmethod
+    def _critical_row(row):
+        if row.get("provenance") in {"missing-source", "pass4-bytecode-disasm"}:
+            return False
+        if any(row.get(k) is None for k in ("provenance", "isLibrary", "readabilityScore", "lineCount")):
+            return None
+        return not row["isLibrary"] and row["readabilityScore"] < 75 and row["lineCount"] >= 30
+
+    def _critical_total(self, health):
+        total = health.get("lowReadabilityCriticalCount")
+        if total is not None:
+            return total
+        preview = health.get("lowReadabilityCritical")
+        if preview is None:
+            return None
+        if len(preview) < 40:
+            return len(preview)
+        # A full legacy preview is only a lower bound. Reconstruct the total
+        # only when every unique script has the fields used by the analyzer.
+        cached = getattr(self, "_critical_total_cache", None)
+        if cached is not None and cached[0] is health:
+            return cached[1]
+        clones = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+        seen = count = 0
+        for sid, row in (health.get("perScript") or {}).items():
+            if sid in clones:
+                continue
+            seen += 1
+            critical = self._critical_row(row)
+            if critical is None:
+                return None
+            count += critical
+        total = count if seen == health.get("uniqueScripts") and count >= len(preview) else None
+        self._critical_total_cache = (health, total)
+        return total
+
     def _health_summary(self) -> dict:
         health = self._meta("decompileHealth", {}) or {}
+        total = health.get("uniqueScripts", 0)
+        counts = health.get("provenanceCounts") or {}
+        missing = health.get("missingSourceCount")
+        coverage = health.get("sourceCoverage")
+        score = health.get("decompiledReadability")
+        # Older exports only stored the overall mean. Recover the source-only
+        # mean from complete, clone-free scores, never from a rounded average.
+        if missing is None and counts and sum(counts.values()) == total:
+            missing = counts.get("missing-source", 0)
+        if missing is not None and total:
+            sourced = total - missing
+            if coverage is None:
+                coverage = round(100 * sourced / total, 1)
+            if score is None and sourced:
+                clones = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+                scores = [row.get("readabilityScore") for sid, row in (health.get("perScript") or {}).items()
+                          if sid not in clones and row.get("provenance") != "missing-source"]
+                if len(scores) == sourced and None not in scores:
+                    score = round(sum(scores) / sourced, 1)
         return {
-            "uniqueScripts": health.get("uniqueScripts", 0),
+            "uniqueScripts": total,
             "averageReadability": health.get("averageReadability", 0.0),
-            "provenanceCounts": health.get("provenanceCounts") or {},
+            "decompiledReadability": score,
+            "sourceCoverage": coverage,
+            "missingSourceCount": missing,
+            "nonFallbackSourceCount": health.get("nonFallbackSourceCount"),
+            "nonFallbackCoverage": health.get("nonFallbackCoverage"),
+            "nonFallbackReadability": health.get("nonFallbackReadability"),
+            "provenanceCounts": counts,
             "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
-            "lowReadabilityCritical": len(health.get("lowReadabilityCritical") or []),
+            "lowReadabilityCritical": self._critical_total(health),
         }
 
     def _client_pacing_line(self) -> str | None:
         """One line: how many client remotes the game paces itself (known-safe pace, not the server limit) and the busiest examples."""
-        stats = (self.graph.get("stats") or {}).get("pacing") or {}
+        stats = (self._meta("stats") or {}).get("pacing") or {}
         if not stats.get("pacedRemotes"):
             return None
         rows = [(p, pacing_label(p["clientPacing"])) for p in self.protocol if p.get("clientPacing")]
@@ -1143,7 +1194,7 @@ class GameRefIndex:
         return line
 
     def _overlay_stats(self) -> dict:
-        stats = self.graph.get("stats", {})
+        stats = self._meta("stats", {})
         info = self.overlay_info()
         if info is None or not isinstance(stats, dict):
             return stats
@@ -1189,11 +1240,7 @@ class GameRefIndex:
     def get_remote_protocol(self, query: str = "", limit: int = 10, untyped: bool = False) -> dict:
         limit = max(1, min(int(limit), 100))
         q = query.strip().lower()
-        proto_list = self._meta("protocol", []) or []
-        if proto_list is self._protocol:
-            proto_list = self.protocol_ranked
-        else:
-            proto_list = sorted(self._overlay_apply(proto_list), key=self._protocol_rank)
+        proto_list = self.protocol_ranked
         live_any = has_live_evidence(proto_list) or (self._overlay is not None and bool(self._overlay.get("shapes") or self._overlay.get("listeners")))
         hits = []
         for p in proto_list:
@@ -1900,22 +1947,67 @@ class GameRefIndex:
             "classes": matched[:lim],
         }
 
+    def _health_candidates(self, health):
+        """Expand capped graph previews once per index, including legacy snapshots."""
+        cached = getattr(self, "_health_candidates_cache", None)
+        if cached is not None and cached[0] is health:
+            return cached[1:]
+        missing = health.get("missingOrFallback") or []
+        low = health.get("lowReadabilityCritical") or []
+        more_missing = health.get("missingOrFallbackCount", len(missing)) > len(missing)
+        total_low = health.get("lowReadabilityCriticalCount")
+        more_low = len(low) == 40 if total_low is None else total_low > len(low)
+        if not (more_missing or more_low):
+            return missing, low
+
+        seen = {r["id"] for r in missing + low}
+        clones = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+        ranks = {h["id"]: (i, h.get("inDegree", 0)) for i, h in enumerate(self._meta("hubs", []) or [], 1)}
+        extra_missing, extra_low = [], []
+        for sid, row in (health.get("perScript") or {}).items():
+            if sid in seen or sid in clones:
+                continue
+            provenance = row.get("provenance")
+            fallback = provenance in {"missing-source", "pass4-bytecode-disasm"}
+            if fallback:
+                if not more_missing:
+                    continue
+            elif not more_low or not self._critical_row(row):
+                continue
+            node = self._node_lookup(sid)
+            if not node or node.get("runtimeCloneOf") is not None:
+                continue
+            rank, degree = ranks.get(sid, (None, 0))
+            item = {"id": sid, "logicalPath": node["logicalPath"], "readableFile": node.get("readableFile"),
+                    "provenance": provenance, "hubRank": rank, "inDegree": degree}
+            if fallback:
+                extra_missing.append({**item, "context": row.get("context")})
+            else:
+                extra_low.append({**item, "readabilityScore": row["readabilityScore"],
+                                  "lineCount": row["lineCount"], "anonLocals": row.get("anonLocals", 0)})
+        extra_missing.sort(key=lambda r: (-r["inDegree"], r["logicalPath"], r["id"]))
+        extra_low.sort(key=lambda r: (-r["inDegree"], r["readabilityScore"], -r["anonLocals"], r["logicalPath"], r["id"]))
+        self._health_candidates_cache = (health, missing + extra_missing, low + extra_low)
+        return self._health_candidates_cache[1:]
+
     def get_decompile_health(self, query: str = "", limit: int = 30) -> dict:
         """Audit decompilation coverage, provenance, and critical low-readability / fallback scripts."""
         health = self._meta("decompileHealth", {}) or {}
         q = query.strip().lower()
         lim = max(1, min(int(limit), 80))
-        missing = health.get("missingOrFallback") or []
-        low = health.get("lowReadabilityCritical") or []
+        missing, low = self._health_candidates(health)
+        scope = {
+            "missingOrFallbackIndexed": len(missing),
+            "lowReadabilityCriticalIndexed": len(low),
+            "lowReadabilityCriticalTotal": self._critical_total(health),
+        }
         if q:
             missing = [x for x in missing if q in x.get("logicalPath", "").lower() or q in x.get("provenance", "").lower()]
             low = [x for x in low if q in x.get("logicalPath", "").lower() or q in x.get("provenance", "").lower()]
         return {
-            "uniqueScripts": health.get("uniqueScripts", 0),
-            "averageReadability": health.get("averageReadability", 0.0),
+            **self._health_summary(),
+            "filterScope": scope,
             "totalAnonLocals": health.get("totalAnonLocals", 0),
-            "provenanceCounts": health.get("provenanceCounts") or {},
-            "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
             "familyResolution": (self._meta("networkArchitecture", {}) or {}).get("familyResolution") or {},
             "missingOrFallback": missing[:lim],
             "lowReadabilityCritical": low[:lim],

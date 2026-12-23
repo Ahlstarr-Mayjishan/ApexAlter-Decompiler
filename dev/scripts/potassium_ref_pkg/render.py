@@ -731,10 +731,14 @@ def render(directory, export, graph, hashes):
     health = graph.get("decompileHealth") or {}
     if health:
         prov_s = ", ".join(f"{k}={v}" for k, v in (health.get("provenanceCounts") or {}).items())
-        polish_hint = " — run `--polish` to rename anonymous locals" if health.get("decompiledReadability", health.get("averageReadability", 100)) < 80 and health.get("totalAnonLocals", 0) > 50 else ""
+        score = health.get("nonFallbackReadability")
+        score_label = f"{score}/100" if score is not None else "unavailable"
+        polish_hint = " — run `--polish` to rename anonymous locals" if score is not None and score < 80 and health.get("totalAnonLocals", 0) > 50 else ""
         brain += (
-            f"- **Decompile health**: avg readability **{health.get('decompiledReadability', health.get('averageReadability', 0))}/100** on decompiled sources "
-            f"({health.get('sourceCoverage', 100.0)}% of scripts have source; overall {health.get('averageReadability', 0)}) "
+            f"- **Decompile health**: {health.get('nonFallbackSourceCount', 0)}/{health.get('uniqueScripts', 0)} unique scripts "
+            f"have source (readability **{score_label}** on decompiled sources, excluding disassembly). "
+            f"Including disassembly, coverage is {health.get('sourceCoverage', 0)}% and readability is "
+            f"{health.get('decompiledReadability', 0)}/100. Overall readability is {health.get('averageReadability', 0)}/100 "
             f"({health.get('totalAnonLocals', 0)} anonymous locals, {health.get('missingOrFallbackCount', 0)} missing/Pass-4 fallback"
             + (f"; {md(prov_s)}" if prov_s else "")
             + f"){polish_hint}.\n"

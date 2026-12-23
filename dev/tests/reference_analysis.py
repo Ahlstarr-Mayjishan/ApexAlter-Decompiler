@@ -2391,6 +2391,138 @@ return {}
         self.assertLessEqual(len(gb_md.encode("utf-8")), ref.PAGE_BYTES)
 
 
+    def test_health_separates_disassembly_and_source_literals(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_pkg.semantics import detect_provenance
+        for marker in ("Tovek", "Pass 4 Disassembler", "DECOMPILE FAILED", "Source unavailable in export",
+                       "Decompiled with Potassium", "-- Decompiled with Medal"):
+            self.assertEqual(detect_provenance(f'return "{marker}"', False), "clean-or-studio", marker)
+        self.assertEqual(detect_provenance("--!strict\n-- Decompiled with Tovek.\nreturn 1", False), "tovek")
+        self.assertEqual(detect_provenance("--[[\nDecompiled with Medal\n]]\nreturn 2", False), "medal")
+        self.assertEqual(detect_provenance("return [[\n-- DECOMPILE FAILED\n]]", False), "clean-or-studio")
+        self.fixture.add("missing", "Missing", "root", "return 7", status="failed")
+        self.fixture.add("asm", "Disassembly", "root", "-- [Potassium Bytecode Intelligence Fallback — Pass 4 Disassembler]\n")
+        graph = self.fixture.write().graph()
+        health = graph["decompileHealth"]
+        self.assertEqual(health["sourceCoverage"], 66.7)
+        self.assertEqual(health["decompiledReadability"], 67.5)
+        self.assertEqual(health["averageReadability"], 45.0)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for result in (health, idx.get_decompile_health(), idx.get_game_brain()["decompileHealth"]):
+                    self.assertEqual(result["nonFallbackSourceCount"], 1)
+                    self.assertEqual(result["nonFallbackCoverage"], 33.3)
+                    self.assertEqual(result["nonFallbackReadability"], 100.0)
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+        self.assertIn("1/3", (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8"))
+
+    def test_brain_missing_sqlite_sections_fall_back_to_graph(self):
+        import sqlite3
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.write().graph()
+        expected = GameRefIndex(self.fixture.root, fast=False).get_game_brain()
+        db = sqlite3.connect(self.fixture.root / "_ref/query.sqlite")
+        try:
+            db.execute("DELETE FROM meta WHERE k IN ('protocol', 'hubs', 'flows', 'mechanics', 'stats')")
+            db.commit()
+        finally:
+            db.close()
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            self.assertFalse(idx._full_loaded)
+            self.assertEqual(idx.get_game_brain(), expected)
+            self.assertTrue(idx._full_loaded)
+        finally:
+            if idx._db is not None:
+                idx._db.close()
+
+    def test_health_search_beyond_preview(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        for i in range(62):
+            self.fixture.add(f"m{i}", f"Missing{i:02}", "root", "return 1", status="failed")
+        noisy = "".join(f"local v{i} = {i}\n" for i in range(35))
+        for i in range(42):
+            self.fixture.add(f"c{i}", f"Critical{i:02}", "specials", noisy)
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        self.fixture.add("copy", "Critical41", "world", noisy)
+        graph = self.fixture.write().graph()
+        self.assertEqual(graph["dedup"]["canonicalMap"]["copy"], "c41")
+        health = graph["decompileHealth"]
+        self.assertEqual(len(health["missingOrFallback"]), 60)
+        self.assertEqual(len(health["lowReadabilityCritical"]), 40)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for query, bucket, expected in (("missing61", "missingOrFallback", "m61"),
+                                                ("CRITICAL41", "lowReadabilityCritical", "c41")):
+                    result = _dispatch_tool(idx, "lookup", {"section": "health", "query": query, "limit": 1})
+                    self.assertEqual([x["id"] for x in result[bucket]], [expected])
+                full = idx.get_decompile_health(limit=80)
+                self.assertEqual(len(full["missingOrFallback"]), 62)
+                self.assertEqual(len(full["lowReadabilityCritical"]), 42)
+                self.assertEqual(full["missingOrFallback"][:60], health["missingOrFallback"])
+                self.assertEqual(full["lowReadabilityCritical"][:40], health["lowReadabilityCritical"])
+                # Legacy reports capped the list at 40 without storing the full count.
+                legacy = idx._meta("decompileHealth")
+                legacy.pop("lowReadabilityCriticalCount")
+                summary = idx._health_summary() if fast else idx.get_game_brain()["decompileHealth"]
+                self.assertEqual(summary["lowReadabilityCritical"], 42)
+                scope = idx.get_decompile_health("Critical41", limit=1)["filterScope"]
+                self.assertEqual(scope["lowReadabilityCriticalTotal"], 42)
+                incomplete = {**legacy, "perScript": dict(legacy["perScript"])}
+                incomplete["perScript"].pop("c41")
+                self.assertIsNone(idx._critical_total(incomplete))
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
+    def test_health_cache_distinguishes_failed_exports(self):
+        for reverse in (False, True):
+            ws = Fixture(self.base / str(reverse))
+            for i in range(2):
+                failed = bool(i) == reverse
+                ws.add(f"s{i}", f"Sample{i}", "specials", "return 42", status="failed" if failed else "ok")
+            health = ws.write().graph()["decompileHealth"]
+            self.assertEqual(health["missingSourceCount"], 1)
+            self.assertEqual(health["perScript"][f"s{int(reverse)}"]["provenance"], "missing-source")
+
+    def test_health_query_includes_coverage_and_legacy_scores(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("server", "ServerOnly", "root", "-- Source unavailable in export.\n", "Script", status="failed")
+        graph = self.fixture.write().graph()
+        health = graph["decompileHealth"]
+        keys = ("averageReadability", "sourceCoverage", "decompiledReadability", "missingSourceCount")
+        expected = {k: health[k] for k in keys}
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                detail = idx.get_decompile_health()
+                self.assertEqual(detail["filterScope"]["missingOrFallbackIndexed"], 1)
+                for result in (idx.get_game_brain()["decompileHealth"], detail):
+                    self.assertEqual({k: result.get(k) for k in keys}, expected)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+        self.assertEqual(health["lowReadabilityCriticalCount"], 0)
+        del health["lowReadabilityCriticalCount"]
+        for key in keys[1:]:
+            del health[key]
+        path = self.fixture.root / "_ref/graph.json"
+        path.write_bytes(ref.json_bytes(graph))
+        result = GameRefIndex(self.fixture.root).get_decompile_health()
+        self.assertEqual({k: result.get(k) for k in keys}, expected)
+        health["perScript"].clear()
+        path.write_bytes(ref.json_bytes(graph))
+        self.assertIsNone(GameRefIndex(self.fixture.root).get_decompile_health()["decompiledReadability"])
+
     def test_readability_split_excludes_missing_source(self):
         self.fixture.add("rd_a", "ReadA", "specials", 'local M = {}\nfunction M.Run() return 1 end\nreturn M\n')
         self.fixture.add("rd_b", "ReadB", "specials", 'local M = {}\nfunction M.Go() return 2 end\nreturn M\n')
