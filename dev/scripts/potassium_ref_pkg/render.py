@@ -223,6 +223,8 @@ def render_readme(directory, graph):
 def render(directory, export, graph, hashes):
     if getattr(export, "privacy", None) is not None:
         privacy.set_active(export.privacy)
+    canonical = graph["dedup"]["canonicalMap"]
+    clone_counts = collections.Counter(canonical.values())
     groups = collections.defaultdict(list)
     for node in export.scripts:
         key = node.segments[0] if len(node.segments) > 1 else "[detached scripts]"
@@ -238,7 +240,11 @@ def render(directory, export, graph, hashes):
             anchor = "s-" + digest(node.id.encode("utf-8"))[:12]
             entry = f'<a id="{anchor}"></a>\n\n## {md(node.logical)}\n\n'
             entry += f"Class: {md(node.cls)}; ID: {md(node.id)}; source: {'missing' if node.missing else 'available'}; analysis: {item['parseStatus']}.\n\n"
-            entry += f"[Source đọc được](../{quote(node.readable)}) — `{md(node.rojo)}`; offset +{HEADER_LINES}.\n\n"
+            label = "Source đọc được"
+            if node.id in canonical:
+                label = "Source dùng chung"
+                entry += f"Bản gốc: {md(export.nodes[canonical[node.id]].logical)}. Context: {md(item.get('executionContext', 'client-only'))}.\n\n"
+            entry += f"[{label}](../{quote(node.readable)}) — `{md(node.rojo)}`; offset +{HEADER_LINES}.\n\n"
             for heading, edges in (("REQUIRES", item["requires"]), ("REMOTES", item["remotes"])):
                 entry += heading + ":\n\n"
                 entry += "\n".join(f"- {md(export.nodes[edge['target']].logical)} — dòng gốc {edge['line']}" + (f"; {md(edge['api'])}; {edge['mode']}; {edge['direction']}" if heading == "REMOTES" else "") for edge in edges) or "- Không có liên kết đã xác định."
@@ -1221,11 +1227,14 @@ def render(directory, export, graph, hashes):
         return f"{len(values)}; " + (text if len(text) <= 300 else text[:297] + "...")
 
     for node in export.scripts:
+        if node.id in canonical:
+            continue
+        badge = f"; clones: {clone_counts[node.id]}" if node.id in clone_counts else ""
         item = graph["scripts"][node.id]
         anchor = "s-" + digest(node.id.encode("utf-8"))[:12]
         detail = details[anchor] + "#" + anchor
         relative_detail = os.path.relpath(export.ref / details[anchor], (export.ref / node.readable).parent).replace("\\", "/") + "#" + anchor
-        header = [f"-- Potassium reference {VERSION}; offset +{HEADER_LINES}; static evidence, not runtime observation",
+        header = [f"-- Potassium reference {VERSION}; offset +{HEADER_LINES}; static evidence, not runtime observation{badge}",
                   "-- PATH: " + json.dumps(node.logical, ensure_ascii=False),
                   "-- SOURCE: " + json.dumps(privacy.active().scrub(node.rojo.replace("\\", "/"), ident=True), ensure_ascii=False),
                   "-- REQUIRES: " + brief([export.nodes[edge["target"]].logical for edge in item["requires"]]),
@@ -1262,9 +1271,10 @@ def render(directory, export, graph, hashes):
     for name in ("README.md", "INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md", "FEATURES.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
-    actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0
-    if actual != len(export.scripts):
-        raise RefError(f"Readable file count mismatch: {actual}/{len(export.scripts)}")
+    expected = {node.readable for node in export.scripts}
+    actual = {path.relative_to(directory).as_posix() for path in (directory / "readable").rglob("*.luau") if path.is_file()}
+    if expected != actual or len(actual) != len(export.scripts) - len(canonical):
+        raise RefError("Readable paths differ from the canonical script set")
     files = sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file())
     write_file(directory, ".generation.json", json_bytes({"format": FORMAT, "formatVersion": 1, "files": files}))
 

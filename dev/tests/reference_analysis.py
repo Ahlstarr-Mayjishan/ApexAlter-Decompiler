@@ -915,6 +915,175 @@ return {}
         self.assertEqual(graph["stats"]["remoteBreakdown"]["exact"], 1)
         self.assertEqual(graph["stats"]["remoteBreakdown"]["inferred"], 2)
 
+    def test_clone_prefers_matching_starter_path_over_identical_templates(self):
+        self.fixture.nodes.extend([
+            dict(id="sg", name="StarterGui", className="StarterGui", parentId=None),
+            dict(id="players", name="Players", className="Players", parentId=None),
+            dict(id="user", name="TestUserA", className="Player", parentId="players"),
+            dict(id="gui", name="PlayerGui", className="PlayerGui", parentId="user"),
+            dict(id="alpha", name="Alpha", className="Folder", parentId="sg"),
+            dict(id="beta", name="Beta", className="Folder", parentId="sg"),
+            dict(id="mounted", name="Beta", className="Folder", parentId="gui"),
+            dict(id="starter", name="StarterPlayer", className="StarterPlayer", parentId=None),
+            dict(id="scripts", name="StarterPlayerScripts", className="StarterPlayerScripts", parentId="starter"),
+            dict(id="running", name="PlayerScripts", className="PlayerScripts", parentId="user"),
+            dict(id="pack", name="StarterPack", className="StarterPack", parentId=None),
+            dict(id="bag", name="Backpack", className="Backpack", parentId="user"),
+        ])
+        for sid, parent in (("storage", "specials"), ("first", "alpha"), ("expected", "beta"), ("copy", "mounted"),
+                            ("client", "scripts"), ("client_copy", "running"), ("tool", "pack"), ("tool_copy", "bag")):
+            self.fixture.add(sid, "Widget", parent, "return 42\n")
+        self.fixture.add("variant", "Widget", "mounted", "return 43\n")
+        graph = self.fixture.write().graph()
+        mapping = graph["dedup"]["canonicalMap"]
+        self.assertEqual(mapping["copy"], "expected")
+        self.assertEqual(mapping["client_copy"], "client")
+        self.assertEqual(mapping["tool_copy"], "tool")
+        self.assertNotIn("variant", mapping)
+
+    def test_search_prefix_filter_preserves_optional_and_alternative_matches(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("prefix", "Example", "specials", "Alpha7()\nreturn 1\n")
+        self.fixture.add("unicode", "ExampleUnicode", "specials", 'print("ſample7")\n')
+        self.fixture.write().graph()
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for pattern in (r"AlphaX?7", r"AlphaX(?#note)?7", r"AlphaX*7", r"AlphaX{0,2}7", r"Missing|Alpha7",
+                                r"X?Alpha7", r"Alpha[0-9]", r"(?i)alpha7"):
+                    self.assertEqual(idx.search_scripts(pattern, ignore_case=False)["count"], 1, pattern)
+                self.assertEqual(idx.search_scripts(r"ALPHA\d")["count"], 1)
+                self.assertEqual(idx.search_scripts(r"sample\d")["count"], 1)
+                self.assertEqual(idx.search_scripts(r"alpha\d", ignore_case=False)["count"], 0)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
+    def test_symbol_search_groups_shared_definitions_but_keeps_call_sites(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        source = "local M = {}\nfunction M.DoSwing() return 1 end\nreturn M\n"
+        caller = "local M = require(script.Parent.SwingMod)\nM.DoSwing()\nreturn {}\n"
+        for sid, parent in (("copy", "world"), ("template", "specials")):
+            self.fixture.add(sid, "SwingMod", parent, source)
+            self.fixture.add(sid + "_caller", "Caller", parent, caller)
+            self.fixture.add(sid + "_barrel", "Barrel", parent, "return require(script.Parent.LocalImpl)")
+            self.fixture.add(sid + "_impl", "LocalImpl", parent, source.replace("DoSwing", "Local_" + sid))
+        self.fixture.add("variant", "Other", "world", source.replace("return 1", "return 2"))
+        nodes = {n["id"]: n for n in self.fixture.write().graph()["nodes"]}
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                result = _dispatch_tool(idx, "search", {"mode": "symbol", "query": "DoSwing", "limit": 2})
+                for sid in ("copy", "template"):
+                    forwarded = idx.find_symbol("Local_" + sid)["exports"]
+                    self.assertCountEqual([e["module"] for e in forwarded],
+                                          [nodes[sid + suffix]["logicalPath"] for suffix in ("_impl", "_barrel")])
+                self.assertCountEqual([e["module"] for e in result["exports"]],
+                                      [nodes[sid]["logicalPath"] for sid in ("template", "variant")])
+                self.assertCountEqual([e.get("runtimeClones", 0) for e in result["exports"]], [1, 0])
+                self.assertCountEqual([(c["caller"], c["targetModule"]) for c in result["calls"]],
+                                      [(nodes[sid + "_caller"]["logicalPath"], nodes[sid]["logicalPath"])
+                                       for sid in ("copy", "template")])
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
+    def test_legacy_schema_cap_recovers_owner_and_sibling_from_indexed_copies(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_pkg.fast_index import write_query_sqlite
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        src = "return {\n    A = {\n        Damage = 10,\n    },\n    B = {\n        Damage = 20,\n    },\n}\n"
+        self.fixture.add("original", "ItemData", "specials", src)
+        for i in range(30):
+            self.fixture.add(f"copy{i:02}", "ItemData", "world", src)
+        self.fixture.add("other", "ItemData", "world", src.replace("Damage", "Speed"))
+        graph = self.fixture.write().graph()
+        self.assertCountEqual([s["id"] for s in graph["dataSchemas"]], ["original", "other"])
+        # Older indexes could spend all 24 slots on copies before reaching the owner.
+        nodes = {n["id"]: n for n in graph["nodes"]}
+        schema = next(s for s in graph["dataSchemas"] if s["id"] == "original")
+        graph["dataSchemas"] = [dict(schema, id=sid, logicalPath=nodes[sid]["logicalPath"])
+                                for sid in sorted(graph["dedup"]["canonicalMap"])[:24]]
+        folder = self.fixture.root / "_ref"
+        raw = ref.json_bytes(graph)
+        (folder / "graph.json").write_bytes(raw)
+        write_query_sqlite(folder, graph, raw)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for sid in ("original", "copy00", "copy29", "other"):
+                    result = _dispatch_tool(idx, "get_script", {"view": "data", "query": sid})
+                    self.assertEqual(result["logicalPath"], nodes[sid]["logicalPath"])
+                    self.assertEqual(result["unionSchema"], None if sid == "other" else {"Damage": "number"})
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
+    def test_clone_schema_preserves_query_by_copy(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        src = "return {\n" + "".join(
+            f"    {key} = {{\n        Damage = 10,\n    }},\n" for key in ("Sword", "Shield", "Bow")
+        ) + "}\n"
+        self.fixture.add("template", "ItemData", "specials", src)
+        self.fixture.add("copy1", "ItemData", "world", src)
+        self.fixture.add("copy2", "ItemData", "world", src)
+        self.fixture.add("variant", "ItemData", "world", src.replace("10", "11"))
+        graph = self.fixture.write().graph()
+        self.assertCountEqual([s["id"] for s in graph["dataSchemas"]], ["template", "variant"])
+        nodes = {n["id"]: n for n in graph["nodes"]}
+        shared = nodes["template"]["readableFile"]
+        self.assertEqual(nodes["copy1"]["readableFile"], shared)
+        self.assertEqual(nodes["copy2"]["readableFile"], shared)
+        self.assertNotEqual(nodes["variant"]["readableFile"], shared)
+        ref_dir = self.fixture.root / "_ref"
+        self.assertEqual(len(list((ref_dir / "readable").rglob("ItemData*.luau"))), 2)
+        self.assertIn("clones: 2", (ref_dir / shared).read_text(encoding="utf-8").splitlines()[0])
+        index = "".join(path.read_text(encoding="utf-8") for path in (ref_dir / "index").glob("*.md"))
+        self.assertIn("src/copy2/init.luau", index)
+        self.assertIn("Source dùng chung", index)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                from potassium_ref_query_pkg.mcp import _dispatch_tool
+                result = _dispatch_tool(idx, "search", {"mode": "text", "query": "Damage = ", "limit": 4})
+                matches = result["matches"]
+                self.assertEqual([m["script"] for m in matches],
+                                 [nodes["template"]["logicalPath"]] * 3 + [nodes["variant"]["logicalPath"]])
+                self.assertEqual(matches[0]["runtimeClones"], 2)
+                self.assertNotIn("runtimeClones", matches[-1])
+                self.assertEqual(idx.search_scripts(r"Damage = 1[01]")["count"], 6)
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+                copy = idx.read_script_lines("copy2", 2, 3)
+                self.assertEqual(copy["logicalPath"], nodes["copy2"]["logicalPath"])
+                self.assertEqual(copy["content"], idx.read_script_lines("template", 2, 3)["content"])
+                self.assertIn("Damage = 10", copy["content"])
+                schema = idx.inspect_data_table("template")["unionSchema"]
+                self.assertTrue(schema)
+                self.assertEqual(idx.inspect_data_table("copy2")["unionSchema"], schema)
+                self.assertEqual(idx.get_script_dossier("template")["runtimeClones"], 2)
+                self.assertEqual(idx.get_script_dossier("copy1")["runtimeCloneOf"], "template")
+                self.assertNotIn("runtimeClones", idx.get_script_dossier("variant"))
+                if not fast:
+                    idx.nodes["copy1"]["runtimeCloneOf"] = "absent"
+                    idx.nodes["copy2"]["readableFile"] = nodes["variant"]["readableFile"]
+                    self.assertEqual(idx.search_scripts("Damage = ")["count"], 12)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
     def test_library_package_filtering_and_runtime_clone_deduplication(self):
         self.fixture.nodes.extend([
             dict(id="pkgs", name="Packages", className="Folder", parentId="root"),

@@ -1418,6 +1418,13 @@ class GameRefIndex:
             for fn in an.get("exports", []):
                 if q in fn["name"].lower():
                     nd = self.nodes.get(sid, {})
+                    # Relative re-exports and call sites still resolve per instance.
+                    owner = nd.get("runtimeCloneOf")
+                    forwarded = an.get("exportsStatus") == "re-export"
+                    if (owner and not forwarded and owner in self.scripts
+                            and self.scripts[owner].get("exportsStatus") != "re-export"
+                            and nd.get("readableFile") and self.nodes.get(owner, {}).get("readableFile") == nd["readableFile"]):
+                        break
                     exports.append({
                         "module": nd.get("logicalPath", sid),
                         "readableFile": nd.get("readableFile"),
@@ -1425,6 +1432,8 @@ class GameRefIndex:
                         "line": fn["line"],
                         "method": fn.get("method", False),
                     })
+                    if not forwarded and nd.get("runtimeClones"):
+                        exports[-1]["runtimeClones"] = nd["runtimeClones"]
                     if len(exports) >= limit:
                         break
             if len(exports) >= limit:
@@ -1541,22 +1550,39 @@ class GameRefIndex:
             raise QueryError(f"Invalid regex pattern: {err}") from err
         hits = []
         ok_paths = self.__dict__.setdefault("_ok_paths", {})
-        needle = pattern
         literal = not any(ch in ".^$*+?{}[]\\|()" for ch in pattern)
-        lit_ci = literal and ignore_case and pattern.isascii()
-        lit_cs = literal and not ignore_case
-        needle_l = pattern.lower()
-        use_db =self._db is not None and not self._full_loaded
+        needle = pattern if literal else ""
+        # Alternatives can bypass a prefix. Drop the last character because
+        # even a quantifier after an inline comment can make it optional.
+        if not literal and "|" not in pattern:
+            prefix = re.match(r"\^?([A-Za-z0-9_]+)", pattern)
+            if prefix:
+                needle = prefix[1][:-1]
+        lit_ci = bool(needle) and ignore_case and needle.isascii()
+        lit_cs = bool(needle) and not ignore_case
+        needle_l = needle.lower()
+        use_db = self._db is not None and not self._full_loaded
         if use_db:
-            rows = self._db.execute("SELECT id, node_json FROM scripts").fetchall()
+            rows = self._db.execute("SELECT id, node_json, readable FROM scripts").fetchall()
             rows.sort(key=lambda r: r[0])
-            entries = ((sid, json.loads(nj)) for sid, nj in rows)
+            readable_by_id = {sid: rel for sid, _, rel in rows}
+            entries = ((sid, json.loads(nj)) for sid, nj, _ in rows)
         else:
             entries = ((sid, self.nodes.get(sid)) for sid in sorted(self.scripts))
         for sid, node in entries:
             if not node or node.get("sourceMissing"):
                 continue
             rel = node.get("readableFile")
+            # Older exports can keep separate readable files for runtime clones.
+            owner = node.get("runtimeCloneOf")
+            if owner and rel:
+                if use_db:
+                    owner_rel = readable_by_id.get(owner)
+                else:
+                    owner_node = self.nodes.get(owner) if owner in self.scripts else None
+                    owner_rel = (owner_node or {}).get("readableFile")
+                if rel == owner_rel:
+                    continue
             path = ok_paths.get(rel)  # validated + existing earlier; the index is immutable per generation
             if path is None:
                 path = self._safe_readable_path(rel)
@@ -1564,7 +1590,7 @@ class GameRefIndex:
                     continue
                 if isinstance(rel, str):
                     ok_paths[rel] = path
-            text, lowered =self._read_text_cached(path, want_lower=lit_ci)
+            text, lowered = self._read_text_cached(path, want_lower=lit_ci)
             # Literal-pattern prefilters only ever skip files that cannot match (rx still confirms every hit).
             if lit_ci and lowered is not None and needle_l not in lowered:
                 continue
@@ -1592,6 +1618,8 @@ class GameRefIndex:
                         "requiresCount": len(an.get("requires", [])),
                         "remotesCount": len(an.get("remotes", [])),
                     })
+                    if node.get("runtimeClones"):
+                        hits[-1]["runtimeClones"] = node["runtimeClones"]
                     if len(hits) >= limit:
                         return {"pattern": pattern, "truncated": True, "count": len(hits), "matches": hits}
         return {"pattern": pattern, "truncated": False, "count": len(hits), "matches": hits}
@@ -1788,7 +1816,14 @@ class GameRefIndex:
                     if len(entries) >= lim:
                         break
             i += 1
-        schema_rec = next((s for s in (self._meta("dataSchemas", []) or []) if s.get("id") == node["id"]), None)
+        # Older indexes could fill the 24 slots with copies before the owner.
+        # Only inspect indexed schemas, never scan all nodes or match by name.
+        schemas = {s["id"]: s for s in self._meta("dataSchemas", []) or []}
+        owner = node.get("runtimeCloneOf") or node["id"]
+        schema_rec = schemas.get(node["id"]) or schemas.get(owner)
+        if not schema_rec and schemas:
+            canonical = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+            schema_rec = next((record for sid, record in schemas.items() if canonical.get(sid) == owner), None)
         return {
             "found": True,
             "logicalPath": node["logicalPath"],
@@ -1954,6 +1989,7 @@ class GameRefIndex:
             "logicalPath": node["logicalPath"],
             "className": node.get("className"),
             "readableFile": node.get("readableFile"),
+            **{key: node[key] for key in ("runtimeClones", "runtimeCloneOf") if key in node},
             "context": hinfo.get("context"),
             "executionContext": an.get("executionContext"),
             "isLibrary": hinfo.get("isLibrary"),
