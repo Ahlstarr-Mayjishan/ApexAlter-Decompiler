@@ -1372,14 +1372,20 @@ def _layout_or_reason(orig: Chunk, compiler: Path, source: bytes) -> tuple[_Layo
     return _Layout(text, span, ups), None
 
 
-def _rename(body: str, mapping: dict[str, str]) -> str:
-    """Rename free uses of ``mapping`` keys in ``body``; field names after ``.``/``:`` stay."""
+def _rename(body: str, mapping: dict[str, str]) -> str | None:
+    """Rename candidate uses and reject possible capture by an existing variable."""
     if not mapping:
         return body
+    # Nested method declarations bind self even if no parameter token exists.
+    # Without scope information, avoid both capturing and rewriting that binding.
+    if "function" in body and ":" in body and (
+        "self" in mapping or any(dst.split(".", 1)[0] == "self" for dst in mapping.values())
+    ):
+        return None
     try:
         tokens = _lex(body)
     except Exception:
-        return body
+        return None
     fields = set()
     if "{" in body and "=" in body:
         # Parse the parameter list and body as a function expression. Commas
@@ -1391,18 +1397,25 @@ def _rename(body: str, mapping: dict[str, str]) -> str:
             parser.block()
             fields = {p - len(prefix) for p in parser.named_field_offsets}
         except Exception:
-            return body
+            return None
+    names = set()
     out, last, prev = [], 0, None
     for tok in tokens:
         if tok.start in fields:
             prev = tok
             continue
-        if tok.kind == "name" and tok.value in mapping and (prev is None or prev.syntax not in (".", ":", "::")):
-            out.append(body[last : tok.start])
-            out.append(mapping[tok.value])
-            last = tok.end
+        if tok.kind == "name" and (prev is None or prev.syntax not in (".", ":", "::")):
+            names.add(tok.value)
+            if tok.value in mapping:
+                out.append(body[last : tok.start])
+                out.append(mapping[tok.value])
+                last = tok.end
         if tok.kind != "comment":
             prev = tok
+    # Record keys and member names cannot capture a renamed upvalue.
+    # Parameters, local bindings and computed keys still count as possible collisions.
+    if any(src in names and dst.split(".", 1)[0] in names for src, dst in mapping.items()):
+        return None
     out.append(body[last:])
     return "".join(out)
 
@@ -1418,7 +1431,8 @@ def _splice(base: _Layout, alt: _Layout, index: int) -> str | None:
     mapping = _alias_mapping(base.text, alt.text)
     if len(old) == len(new):
         mapping.update({o: n for o, n in zip(old, new) if o and n and o != n})
-    return base.text[:b0] + _rename(body, mapping) + base.text[b1:]
+    renamed = _rename(body, mapping)
+    return None if renamed is None else base.text[:b0] + renamed + base.text[b1:]
 
 
 _ALIAS = re.compile(r"^local\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)\s*;?\s*$", re.M)
