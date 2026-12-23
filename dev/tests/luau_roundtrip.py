@@ -424,6 +424,17 @@ class Compare(unittest.TestCase):
         self.assertEqual([rt.bucket(s) for s in (1.0, 0.95, 0.7, 0.1)], ["exact", "close", "differs", "far"])
 
 
+class DifferenceKindIndexing(unittest.TestCase):
+    def test_example_is_read_from_the_list_the_matcher_diffed(self):
+        # flow and tokens normally have equal length, but the matcher's indices belong to flow.
+        def proto(flow):
+            return rt.Proto(0, 0, 0, False, [], [], [], 1, None, tokens=["k", "ret"], flow=flow)
+
+        kind, example = rt.difference_kind(proto(["k", "nop", "ret@1"]), proto(["k", "nop", "ret@2"]))
+        self.assertEqual(kind, "replace ret -> ret")
+        self.assertEqual(example, "ret@1 -> ret@2")
+
+
 class ExportFolder(unittest.TestCase):
     """score_export and write_best with compile_source stubbed by fixtures."""
 
@@ -1021,6 +1032,20 @@ class WithCompiler(unittest.TestCase):
         self.assertIn("1", example)
         self.assertEqual(rt.difference_kind(fa, fc)[0], "signature: upvalues")
         self.assertEqual(rt.difference_kind(fa, None)[0], "missing in the candidate")
+
+    def test_difference_kind_shows_the_flow_origin(self):
+        def fn(src):
+            binary, err = rt.compile_source(COMPILER, src, 1)
+            self.assertIsNone(err)
+            ch = rt.parse(binary, roblox_encoded=False)
+            return ch.protos[ch.protos[ch.main].children[0]]
+
+        fa = fn(b"return function(a, b) return a end\n")
+        fb = fn(b"return function(a, b) return b end\n")
+        self.assertEqual(fa.tokens, fb.tokens)
+        kind, example = rt.difference_kind(fa, fb)
+        self.assertNotEqual(kind, "no difference")
+        self.assertNotEqual(example.split(" -> ")[0], example.split(" -> ")[1], example)
 
     def test_capture_origin_is_judged_in_the_parent_not_the_closure(self):
         orig_src = b"local function f()\n\tlocal x = g()\n\treturn function() return x end\nend\nreturn f\n"

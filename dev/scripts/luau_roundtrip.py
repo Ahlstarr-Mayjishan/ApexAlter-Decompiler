@@ -786,6 +786,10 @@ def _tokens(
         if (name in ("CALL", "CALLFB") and c == 0) or (name == "GETVARARGS" and b == 0):
             top = a
         if is_namecall:
+            # No cellwrite for A+1: self lands in a temporary above every live local, and a captured
+            # local sits in a local slot until its CLOSEUPVALS (which drops it from ref_cells). Probed
+            # with luau-compile -O0/-O1/-O2 on loop/break/continue/return/repeat scopes and on every
+            # tracked .luau file: A+1 was never in ref_cells.
             written[a + 1] = pc
             if self_value is None:
                 values.pop(a + 1, None)
@@ -1589,7 +1593,8 @@ def difference_kind(op: Proto, cp: Proto | None) -> tuple[str, str]:
     for tag, i1, i2, j1, j2 in opcodes:
         if tag == "equal":
             continue
-        a, b = op.tokens[i1 : min(i2, i1 + 2)], cp.tokens[j1 : min(j2, j1 + 2)]
+        # The matcher indexed left/right (the flow when present), so slice those, not .tokens.
+        a, b = left[i1 : min(i2, i1 + 2)], right[j1 : min(j2, j1 + 2)]
         group = f"{tag} {' '.join(map(_token_kind, a)) or '-'} -> {' '.join(map(_token_kind, b)) or '-'}"
         return group, f"{' '.join(a)} -> {' '.join(b)}"
     return "other", ""
