@@ -545,7 +545,8 @@ for _tool in _ALL_TOOLS + _COMPOSITE_TOOLS + _BRAIN_TOOLS:
                 _pschema["maximum"] = _BOUND_DEFAULTS[_pname]
 
 MAX_RESPONSE_BYTES = 24000
-# Heavy list-style tools accept budget_bytes (default 12000, 2000..60000) and shrink by value via index.fit_to_budget.
+# Heavy list-style tools accept budget_bytes (default 12000, 2000..60000) and shrink via index.fit_to_budget,
+# least relevant to the call's query first.
 _BUDGETED_TOOLS = frozenset({
     "get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_protocol", "get_game_brain",
     "get_remote_protocol", "get_packet_protocol", "lookup",
@@ -554,7 +555,7 @@ for _tool in _ALL_TOOLS + _COMPOSITE_TOOLS:
     if _tool["name"] in _BUDGETED_TOOLS:
         _tool["inputSchema"].setdefault("properties", {})["budget_bytes"] = {
             "type": "integer",
-            "description": "Max JSON size of the reply (default 12000, min 2000, max 60000). Longest nested lists/strings are shortened first; a trimmed reply carries truncated/omitted counts.",
+            "description": "Max JSON size of the reply (default 12000, min 2000, max 60000). Items least relevant to query are cut first; a trimmed reply lists omitted counts and omittedNames to refetch via query.",
             "default": BUDGET_DEFAULT_BYTES, "minimum": 2000, "maximum": 60000,
         }
 _BUDGET_HINT = "Response was trimmed; pass a narrower query or smaller limit (or a more specific mode/view) to see more."
@@ -712,7 +713,7 @@ def _fit_budget(data, max_bytes: int = MAX_RESPONSE_BYTES):
 def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
     data = _dispatch_tool_raw(index, name, args)
     if name in _BUDGETED_TOOLS and isinstance(data, dict):
-        data = fit_to_budget(data, args.get("budget_bytes", BUDGET_DEFAULT_BYTES))
+        data = fit_to_budget(data, args.get("budget_bytes", BUDGET_DEFAULT_BYTES), str(args.get("query", "") or ""))
     return data
 
 
