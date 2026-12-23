@@ -2,6 +2,7 @@
 from __future__ import annotations
 from array import array
 import collections
+import hashlib
 import heapq
 from itertools import accumulate
 import json
@@ -581,10 +582,69 @@ def _budget_strings(node, cap, protected=None):
     return n
 
 
-def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES) -> dict:
-    """Shrink `data` to <= budget_bytes by value: longest nested lists first, then long strings, then entry lists.
+# Name-like fields used to rank list items against the caller's query when a reply must be trimmed.
+_RELEVANCE_NAME_KEYS = frozenset({
+    "name", "key", "logicalPath", "scriptPath", "screenGui", "property", "remote", "event", "label",
+})
+_OMITTED_NAMES_PER_LIST = 12
+_OMITTED_NAMES_TOTAL = 40
+_FETCH_HINT = "Items listed in omittedNames were cut; call again with query=<name> to get one in full (narrow queries keep exact matches)."
 
-    Top-level scalars/summary fields are never touched. Adds `truncated: true` and `omitted` (path -> items dropped).
+
+def _is_exact(name: str, q: str) -> bool:
+    n = name.lower()
+    return n == q or n.endswith("/" + q) or n.endswith("." + q)
+
+
+def _relevance(item, q: str) -> int:
+    """3 = the query names this item (or something inside it), 2 = a name contains it, 1 = it appears anywhere, 0 = absent."""
+    if not q:
+        return 0
+    if isinstance(item, str):
+        return 3 if _is_exact(item, q) else (2 if q in item.lower() else 0)
+    if not isinstance(item, (dict, list)):
+        return 0
+    best = 0
+    if isinstance(item, dict):
+        for k, v in item.items():
+            if k in _RELEVANCE_NAME_KEYS and isinstance(v, str):
+                if _is_exact(v, q):
+                    return 3
+                if q in v.lower():
+                    best = 2
+    stack = [v for v in (item.values() if isinstance(item, dict) else item) if isinstance(v, (dict, list))]
+    while stack:  # a container that holds the named thing is as relevant as the thing
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if k in _RELEVANCE_NAME_KEYS and isinstance(v, str) and _is_exact(v, q):
+                    return 3
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        else:
+            stack.extend(v for v in cur if isinstance(v, (dict, list)))
+    if best:
+        return best
+    return 1 if q in json.dumps(item, ensure_ascii=False).lower() else 0
+
+
+def _item_label(item) -> str | None:
+    """Short refetch name of a list item: its name field, last path segment only (query matches substrings)."""
+    if isinstance(item, dict):
+        item = next((item[k] for k in ("name", "key", "logicalPath", "screenGui", "property", "remote", "event", "scriptPath", "label")
+                     if isinstance(item.get(k), str) and item[k]), None)
+    if not isinstance(item, str) or not item:
+        return None
+    return item.rsplit("/", 1)[-1][:60] or item[:60]
+
+
+def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES, query: str = "") -> dict:
+    """Shrink `data` to <= budget_bytes by value: nested lists first, then long strings, then entry lists.
+
+    With a query, the list items least relevant to it go first (`_relevance`); items the query names are never
+    dropped. Without one, the longest list loses its tail first. Kept items keep their order. Top-level
+    scalars/summary fields are never touched. Adds `truncated: true`, `omitted` (path -> items dropped) and
+    `omittedNames` (path -> names of dropped top-level items, refetchable with query=<name>).
     Returns `data` unchanged when it already fits. Deterministic."""
     import copy
     budget = clamp_budget_bytes(budget_bytes)
@@ -592,14 +652,26 @@ def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES) -> dict:
         return data
     out = copy.deepcopy(data)
     original = _jb(data)
+    q = str(query or "").strip().lower()
     omitted: dict = {}
+    cut_items: dict = {}  # top-level list path -> [(relevance, label)] of dropped items
     strings_cut = 0
+    scores: dict = {}
+    dropped: list = []  # keeps dropped items alive so their id() is not reused by the score cache
 
     def size() -> int:
         return _jb(out)
 
+    names_reserve = min(400, budget // 12)
+
     def target() -> int:
-        return budget - 80 - 36 * len(omitted)
+        return budget - 80 - 36 * len(omitted) - (names_reserve if cut_items else 0)
+
+    def score(item) -> int:
+        key = id(item)
+        if key not in scores:
+            scores[key] = _relevance(item, q)
+        return scores[key]
 
     def cut_lists(floor: int, inner_only: bool) -> None:
         while size() > target():
@@ -609,14 +681,28 @@ def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES) -> dict:
             for lst, path, inner in cands:
                 if len(lst) <= floor or (inner_only and not inner):
                     continue
-                if best is None or len(lst) > len(best[0]) or (len(lst) == len(best[0]) and path < best[1]):
-                    best = (lst, path)
+                low = min((score(it) for it in lst), default=3) if q else 0
+                if low >= 3:
+                    continue  # every item is named by the query
+                rank = (low, -len(lst), path)
+                if best is None or rank < best[0]:
+                    best = (rank, lst, path, inner)
             if best is None:
                 return
-            lst, path = best
-            keep = max(floor, len(lst) - max(1, len(lst) // 3))
-            omitted[path] = omitted.get(path, 0) + len(lst) - keep
-            del lst[keep:]
+            (low, _, _), lst, path, inner = best
+            want = min(len(lst) - floor, max(1, len(lst) // 3))
+            # Drop the lowest-scoring items, latest first, never one the query names; without a query this is
+            # the plain tail cut.
+            order = range(len(lst) - 1, -1, -1)
+            pick = sorted((i for i in order if score(lst[i]) < 3), key=lambda i: (score(lst[i]), -i))[:want] if q else list(order)[:want]
+            gone = [lst[i] for i in sorted(pick)]
+            for i in sorted(pick, reverse=True):
+                del lst[i]
+            dropped.extend(gone)
+            omitted[path] = omitted.get(path, 0) + len(gone)
+            if not inner:
+                labels = [(score(it), _item_label(it)) for it in gone]
+                cut_items.setdefault(path, []).extend(t for t in labels if t[1] is not None)
 
     ladder = ((8, None), (8, 300), (4, 300), (4, 120), (2, 120), (1, 80))
     for floor, cap in ladder:
@@ -628,6 +714,19 @@ def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES) -> dict:
     cut_lists(1, False)
     out["truncated"] = True
     out["omitted"] = dict(sorted(omitted.items()))
+    # Name the cut items, most relevant first, in the room reserved for them (never past the budget).
+    names: dict = {}
+    room = budget - _jb(out) - len(_FETCH_HINT) - 60
+    for path in sorted(cut_items):
+        for _, label in sorted(set(cut_items[path]), key=lambda t: (-t[0], t[1]))[:_OMITTED_NAMES_PER_LIST]:
+            cost = len(json.dumps(label, ensure_ascii=False).encode("utf-8")) + 1 + (len(path) + 6 if path not in names else 0)
+            if cost > room or sum(map(len, names.values())) >= _OMITTED_NAMES_TOTAL:
+                break
+            names.setdefault(path, []).append(label)
+            room -= cost
+    if names:
+        out["omittedNames"] = names
+        out["fetchHint"] = _FETCH_HINT
     if strings_cut:
         out["stringsShortened"] = strings_cut
     out["budgetBytes"] = budget
@@ -646,6 +745,14 @@ def _resolve_ref_dir(workspace: str | Path) -> Path:
     return ref.resolve(strict=True)
 
 
+def _source_lines(text: str) -> list[str]:
+    """Match analyzer lines after universal newline decoding, keeping Unicode separators inside literals."""
+    rows = text.split("\n")
+    if not rows[-1]:
+        rows.pop()
+    return rows
+
+
 class GameRefIndex:
     """Read-only index over _ref/graph.json + _ref/query.sqlite and _ref/readable/."""
 
@@ -658,10 +765,6 @@ class GameRefIndex:
         self._graph: dict = {}
         self._nodes: dict = {}
         self._scripts: dict = {}
-        self._protocol: list = []
-        self._hubs: list = []
-        self._mechanics: dict = {}
-        self._flows: list = []
         self._module_calls: list = []
         self._remotes: list = []
         self._edges_by_remote = collections.defaultdict(list)
@@ -679,23 +782,31 @@ class GameRefIndex:
         db_path = self.ref / "query.sqlite"
         if not db_path.is_file():
             return False
+        conn = None
         try:
-            graph_size = (self.ref / "graph.json").stat().st_size
+            graph_path = self.ref / "graph.json"
+            graph_size = graph_path.stat().st_size
             uri = db_path.resolve().as_uri() + "?mode=ro"
             # check_same_thread=False: the MCP server may build an index on its prewarm thread and hand it to the main
             # thread; the connection is still used by one thread at a time.
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
-            row = conn.execute("SELECT v FROM meta WHERE k = 'graphSize'").fetchone()
-            if not row or int(row[0]) != graph_size:
-                conn.close()
+            meta = dict(conn.execute("SELECT k, v FROM meta WHERE k IN ('graphSize', 'graphSha256', 'headerLines')"))
+            if int(meta.get("graphSize", -1)) != graph_size:
                 return False
-            hl = conn.execute("SELECT v FROM meta WHERE k = 'headerLines'").fetchone()
-            if hl:
-                self.header_lines = int(hl[0])
+            # A replacement graph can have exactly the same length. Check the
+            # producer's digest once per open without materializing its JSON.
+            with graph_path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != meta.get("graphSha256"):
+                    return False
+            if "headerLines" in meta:
+                self.header_lines = int(meta["headerLines"])
             self._db = conn
             return True
-        except Exception:
+        except (OSError, sqlite3.Error, TypeError, ValueError):
             return False
+        finally:
+            if conn is not None and self._db is not conn:
+                conn.close()
 
     def _meta(self, key: str, default=None):
         if self._full_loaded:
@@ -708,7 +819,9 @@ class GameRefIndex:
                 val = json.loads(row[0])
                 self._meta_cache[key] = val
                 return val
-            return default
+            # Older indexes may omit whole sections still present in graph.json.
+            if key not in {"protocol", "hubs", "mechanics", "flows", "stats"}:
+                return default
         self._ensure_full_graph()
         return self._graph.get(key, default)
 
@@ -720,10 +833,6 @@ class GameRefIndex:
         self.header_lines = int(self._graph.get("headerLines", HEADER_LINES))
         self._nodes = {n["id"]: n for n in self._graph.get("nodes", [])}
         self._scripts = self._graph.get("scripts", {})
-        self._protocol = self._graph.get("protocol", [])
-        self._hubs = self._graph.get("hubs", [])
-        self._mechanics = self._graph.get("mechanics", {})
-        self._flows = self._graph.get("flows", [])
         self._module_calls = self._graph.get("moduleCalls", [])
         self._remotes = self._graph.get("remotes", [])
 
@@ -764,8 +873,7 @@ class GameRefIndex:
 
     @property
     def protocol(self) -> list:
-        self._ensure_full_graph()
-        return self._overlay_apply(self._protocol)
+        return self._overlay_apply(self._meta("protocol", []))
 
     # --- live evidence overlay: observed types recorded after this generation was built, applied at query time ---
     def set_overlay(self, overlay: dict | None) -> None:
@@ -872,18 +980,15 @@ class GameRefIndex:
 
     @property
     def hubs(self) -> list:
-        self._ensure_full_graph()
-        return self._hubs
+        return self._meta("hubs", [])
 
     @property
     def mechanics(self) -> dict:
-        self._ensure_full_graph()
-        return self._mechanics
+        return self._meta("mechanics", {})
 
     @property
     def flows(self) -> list:
-        self._ensure_full_graph()
-        return self._flows
+        return self._meta("flows", [])
 
     @property
     def module_calls(self) -> list:
@@ -1092,19 +1197,80 @@ class GameRefIndex:
             "top": [f"{item.get('kind')} {item.get('path')}" for item in changes[:top]],
         }
 
+    @staticmethod
+    def _critical_row(row):
+        if row.get("provenance") in {"missing-source", "pass4-bytecode-disasm"}:
+            return False
+        if any(row.get(k) is None for k in ("provenance", "isLibrary", "readabilityScore", "lineCount")):
+            return None
+        return not row["isLibrary"] and row["readabilityScore"] < 75 and row["lineCount"] >= 30
+
+    def _critical_total(self, health):
+        total = health.get("lowReadabilityCriticalCount")
+        if total is not None:
+            return total
+        preview = health.get("lowReadabilityCritical")
+        if preview is None:
+            return None
+        if len(preview) < 40:
+            return len(preview)
+        # A full legacy preview is only a lower bound. Reconstruct the total
+        # only when every unique script has the fields used by the analyzer.
+        cached = getattr(self, "_critical_total_cache", None)
+        if cached is not None and cached[0] is health:
+            return cached[1]
+        clones = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+        seen = count = 0
+        for sid, row in (health.get("perScript") or {}).items():
+            if sid in clones:
+                continue
+            seen += 1
+            critical = self._critical_row(row)
+            if critical is None:
+                return None
+            count += critical
+        total = count if seen == health.get("uniqueScripts") and count >= len(preview) else None
+        self._critical_total_cache = (health, total)
+        return total
+
     def _health_summary(self) -> dict:
         health = self._meta("decompileHealth", {}) or {}
+        total = health.get("uniqueScripts", 0)
+        counts = health.get("provenanceCounts") or {}
+        missing = health.get("missingSourceCount")
+        coverage = health.get("sourceCoverage")
+        score = health.get("decompiledReadability")
+        # Older exports only stored the overall mean. Recover the source-only
+        # mean from complete, clone-free scores, never from a rounded average.
+        if missing is None and counts and sum(counts.values()) == total:
+            missing = counts.get("missing-source", 0)
+        if missing is not None and total:
+            sourced = total - missing
+            if coverage is None:
+                coverage = round(100 * sourced / total, 1)
+            if score is None and sourced:
+                clones = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+                scores = [row.get("readabilityScore") for sid, row in (health.get("perScript") or {}).items()
+                          if sid not in clones and row.get("provenance") != "missing-source"]
+                if len(scores) == sourced and None not in scores:
+                    score = round(sum(scores) / sourced, 1)
         return {
-            "uniqueScripts": health.get("uniqueScripts", 0),
+            "uniqueScripts": total,
             "averageReadability": health.get("averageReadability", 0.0),
-            "provenanceCounts": health.get("provenanceCounts") or {},
+            "decompiledReadability": score,
+            "sourceCoverage": coverage,
+            "missingSourceCount": missing,
+            "nonFallbackSourceCount": health.get("nonFallbackSourceCount"),
+            "nonFallbackCoverage": health.get("nonFallbackCoverage"),
+            "nonFallbackReadability": health.get("nonFallbackReadability"),
+            "provenanceCounts": counts,
             "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
-            "lowReadabilityCritical": len(health.get("lowReadabilityCritical") or []),
+            "lowReadabilityCritical": self._critical_total(health),
         }
 
     def _client_pacing_line(self) -> str | None:
         """One line: how many client remotes the game paces itself (known-safe pace, not the server limit) and the busiest examples."""
-        stats = (self.graph.get("stats") or {}).get("pacing") or {}
+        stats = (self._meta("stats") or {}).get("pacing") or {}
         if not stats.get("pacedRemotes"):
             return None
         rows = [(p, pacing_label(p["clientPacing"])) for p in self.protocol if p.get("clientPacing")]
@@ -1126,7 +1292,7 @@ class GameRefIndex:
         return line
 
     def _overlay_stats(self) -> dict:
-        stats = self.graph.get("stats", {})
+        stats = self._meta("stats", {})
         info = self.overlay_info()
         if info is None or not isinstance(stats, dict):
             return stats
@@ -1172,11 +1338,7 @@ class GameRefIndex:
     def get_remote_protocol(self, query: str = "", limit: int = 10, untyped: bool = False) -> dict:
         limit = max(1, min(int(limit), 100))
         q = query.strip().lower()
-        proto_list = self._meta("protocol", []) or []
-        if proto_list is self._protocol:
-            proto_list = self.protocol_ranked
-        else:
-            proto_list = sorted(self._overlay_apply(proto_list), key=self._protocol_rank)
+        proto_list = self.protocol_ranked
         live_any = has_live_evidence(proto_list) or (self._overlay is not None and bool(self._overlay.get("shapes") or self._overlay.get("listeners")))
         hits = []
         for p in proto_list:
@@ -1188,8 +1350,11 @@ class GameRefIndex:
             return self._with_overlay(self._untyped_protocol(query, hits, limit, live_any))
         exact = bool(q) and any(h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q) for h in hits)
         cap = PROTOCOL_DETAIL_CAP if (len(hits) == 1 or exact) else PROTOCOL_LIST_CAP
-        if exact:
-            hits = [h for h in hits if h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q)] + [h for h in hits if not (h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q))]
+        if q:  # remotes the query names (exact, then path) come before remotes that only carry a matching command
+            def tier(h):
+                lp = h["logicalPath"].lower()
+                return 0 if (lp == q or lp.endswith("/" + q)) else (1 if q in lp else 2)
+            hits = sorted(hits, key=tier)
         matches = []
         for p in hits[:limit]:
             item = dict(p)
@@ -1401,6 +1566,13 @@ class GameRefIndex:
             for fn in an.get("exports", []):
                 if q in fn["name"].lower():
                     nd = self.nodes.get(sid, {})
+                    # Relative re-exports and call sites still resolve per instance.
+                    owner = nd.get("runtimeCloneOf")
+                    forwarded = an.get("exportsStatus") == "re-export"
+                    if (owner and not forwarded and owner in self.scripts
+                            and self.scripts[owner].get("exportsStatus") != "re-export"
+                            and nd.get("readableFile") and self.nodes.get(owner, {}).get("readableFile") == nd["readableFile"]):
+                        break
                     exports.append({
                         "module": nd.get("logicalPath", sid),
                         "readableFile": nd.get("readableFile"),
@@ -1408,6 +1580,8 @@ class GameRefIndex:
                         "line": fn["line"],
                         "method": fn.get("method", False),
                     })
+                    if not forwarded and nd.get("runtimeClones"):
+                        exports[-1]["runtimeClones"] = nd["runtimeClones"]
                     if len(exports) >= limit:
                         break
             if len(exports) >= limit:
@@ -1524,22 +1698,39 @@ class GameRefIndex:
             raise QueryError(f"Invalid regex pattern: {err}") from err
         hits = []
         ok_paths = self.__dict__.setdefault("_ok_paths", {})
-        needle = pattern
         literal = not any(ch in ".^$*+?{}[]\\|()" for ch in pattern)
-        lit_ci = literal and ignore_case and pattern.isascii()
-        lit_cs = literal and not ignore_case
-        needle_l = pattern.lower()
-        use_db =self._db is not None and not self._full_loaded
+        needle = pattern if literal else ""
+        # Alternatives can bypass a prefix. Drop the last character because
+        # even a quantifier after an inline comment can make it optional.
+        if not literal and "|" not in pattern:
+            prefix = re.match(r"\^?([A-Za-z0-9_]+)", pattern)
+            if prefix:
+                needle = prefix[1][:-1]
+        lit_ci = bool(needle) and ignore_case and needle.isascii()
+        lit_cs = bool(needle) and not ignore_case
+        needle_l = needle.lower()
+        use_db = self._db is not None and not self._full_loaded
         if use_db:
-            rows = self._db.execute("SELECT id, node_json FROM scripts").fetchall()
+            rows = self._db.execute("SELECT id, node_json, readable FROM scripts").fetchall()
             rows.sort(key=lambda r: r[0])
-            entries = ((sid, json.loads(nj)) for sid, nj in rows)
+            readable_by_id = {sid: rel for sid, _, rel in rows}
+            entries = ((sid, json.loads(nj)) for sid, nj, _ in rows)
         else:
             entries = ((sid, self.nodes.get(sid)) for sid in sorted(self.scripts))
         for sid, node in entries:
             if not node or node.get("sourceMissing"):
                 continue
             rel = node.get("readableFile")
+            # Older exports can keep separate readable files for runtime clones.
+            owner = node.get("runtimeCloneOf")
+            if owner and rel:
+                if use_db:
+                    owner_rel = readable_by_id.get(owner)
+                else:
+                    owner_node = self.nodes.get(owner) if owner in self.scripts else None
+                    owner_rel = (owner_node or {}).get("readableFile")
+                if rel == owner_rel:
+                    continue
             path = ok_paths.get(rel)  # validated + existing earlier; the index is immutable per generation
             if path is None:
                 path = self._safe_readable_path(rel)
@@ -1547,15 +1738,16 @@ class GameRefIndex:
                     continue
                 if isinstance(rel, str):
                     ok_paths[rel] = path
-            text, lowered =self._read_text_cached(path, want_lower=lit_ci)
+            text, lowered = self._read_text_cached(path, want_lower=lit_ci)
             # Literal-pattern prefilters only ever skip files that cannot match (rx still confirms every hit).
             if lit_ci and lowered is not None and needle_l not in lowered:
                 continue
             if lit_cs and needle not in text:
                 continue
-            if not rx.search(text):
+            # A regex can match an isolated line and fail on the whole file.
+            if literal and not rx.search(text):
                 continue
-            lines = text.splitlines()
+            lines = _source_lines(text)
             body = lines[self.header_lines:]
             an = None
             for idx, line in enumerate(body, 1):
@@ -1574,6 +1766,8 @@ class GameRefIndex:
                         "requiresCount": len(an.get("requires", [])),
                         "remotesCount": len(an.get("remotes", [])),
                     })
+                    if node.get("runtimeClones"):
+                        hits[-1]["runtimeClones"] = node["runtimeClones"]
                     if len(hits) >= limit:
                         return {"pattern": pattern, "truncated": True, "count": len(hits), "matches": hits}
         return {"pattern": pattern, "truncated": False, "count": len(hits), "matches": hits}
@@ -1586,7 +1780,7 @@ class GameRefIndex:
         path = self._safe_readable_path(node.get("readableFile"))
         if path is None:
             return {"query": script_query, "found": False, "error": "Readable file unavailable"}
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _source_lines(path.read_text(encoding="utf-8", errors="replace"))
         body = lines[self.header_lines:]
         total = len(body)
         start = max(1, int(start_line))
@@ -1730,7 +1924,7 @@ class GameRefIndex:
         path = self._safe_readable_path(node.get("readableFile"))
         if path is None:
             return {"query": script_query, "found": False, "error": "Readable file unavailable"}
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _source_lines(path.read_text(encoding="utf-8", errors="replace"))
         body = lines[self.header_lines:]
         kf = key_filter.strip().lower()
         lim = max(1, min(int(limit), 80))
@@ -1770,7 +1964,14 @@ class GameRefIndex:
                     if len(entries) >= lim:
                         break
             i += 1
-        schema_rec = next((s for s in (self._meta("dataSchemas", []) or []) if s.get("id") == node["id"]), None)
+        # Older indexes could fill the 24 slots with copies before the owner.
+        # Only inspect indexed schemas, never scan all nodes or match by name.
+        schemas = {s["id"]: s for s in self._meta("dataSchemas", []) or []}
+        owner = node.get("runtimeCloneOf") or node["id"]
+        schema_rec = schemas.get(node["id"]) or schemas.get(owner)
+        if not schema_rec and schemas:
+            canonical = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+            schema_rec = next((record for sid, record in schemas.items() if canonical.get(sid) == owner), None)
         return {
             "found": True,
             "logicalPath": node["logicalPath"],
@@ -1791,18 +1992,18 @@ class GameRefIndex:
         def _match(items):
             if not q:
                 return items[:lim]
-            out = []
+            keyed, by_script = [], []  # keys the query names come before keys that only a matching script touches
             for item in items:
                 if q in item["key"].lower():
-                    out.append(item)
+                    keyed.append(item)
                     continue
                 if any(
                     q in x.get("logicalPath", "").lower()
                     for bucket in ("writers", "readers", "listeners")
                     for x in item.get(bucket, [])
                 ):
-                    out.append(item)
-            return out[:lim]
+                    by_script.append(item)
+            return (keyed + by_script)[:lim]
 
         attrs = _match(sbus.get("attributes") or [])
         tags = _match(sbus.get("tags") or [])
@@ -1847,22 +2048,67 @@ class GameRefIndex:
             "classes": matched[:lim],
         }
 
+    def _health_candidates(self, health):
+        """Expand capped graph previews once per index, including legacy snapshots."""
+        cached = getattr(self, "_health_candidates_cache", None)
+        if cached is not None and cached[0] is health:
+            return cached[1:]
+        missing = health.get("missingOrFallback") or []
+        low = health.get("lowReadabilityCritical") or []
+        more_missing = health.get("missingOrFallbackCount", len(missing)) > len(missing)
+        total_low = health.get("lowReadabilityCriticalCount")
+        more_low = len(low) == 40 if total_low is None else total_low > len(low)
+        if not (more_missing or more_low):
+            return missing, low
+
+        seen = {r["id"] for r in missing + low}
+        clones = (self._meta("dedup", {}) or {}).get("canonicalMap") or {}
+        ranks = {h["id"]: (i, h.get("inDegree", 0)) for i, h in enumerate(self._meta("hubs", []) or [], 1)}
+        extra_missing, extra_low = [], []
+        for sid, row in (health.get("perScript") or {}).items():
+            if sid in seen or sid in clones:
+                continue
+            provenance = row.get("provenance")
+            fallback = provenance in {"missing-source", "pass4-bytecode-disasm"}
+            if fallback:
+                if not more_missing:
+                    continue
+            elif not more_low or not self._critical_row(row):
+                continue
+            node = self._node_lookup(sid)
+            if not node or node.get("runtimeCloneOf") is not None:
+                continue
+            rank, degree = ranks.get(sid, (None, 0))
+            item = {"id": sid, "logicalPath": node["logicalPath"], "readableFile": node.get("readableFile"),
+                    "provenance": provenance, "hubRank": rank, "inDegree": degree}
+            if fallback:
+                extra_missing.append({**item, "context": row.get("context")})
+            else:
+                extra_low.append({**item, "readabilityScore": row["readabilityScore"],
+                                  "lineCount": row["lineCount"], "anonLocals": row.get("anonLocals", 0)})
+        extra_missing.sort(key=lambda r: (-r["inDegree"], r["logicalPath"], r["id"]))
+        extra_low.sort(key=lambda r: (-r["inDegree"], r["readabilityScore"], -r["anonLocals"], r["logicalPath"], r["id"]))
+        self._health_candidates_cache = (health, missing + extra_missing, low + extra_low)
+        return self._health_candidates_cache[1:]
+
     def get_decompile_health(self, query: str = "", limit: int = 30) -> dict:
         """Audit decompilation coverage, provenance, and critical low-readability / fallback scripts."""
         health = self._meta("decompileHealth", {}) or {}
         q = query.strip().lower()
         lim = max(1, min(int(limit), 80))
-        missing = health.get("missingOrFallback") or []
-        low = health.get("lowReadabilityCritical") or []
+        missing, low = self._health_candidates(health)
+        scope = {
+            "missingOrFallbackIndexed": len(missing),
+            "lowReadabilityCriticalIndexed": len(low),
+            "lowReadabilityCriticalTotal": self._critical_total(health),
+        }
         if q:
             missing = [x for x in missing if q in x.get("logicalPath", "").lower() or q in x.get("provenance", "").lower()]
             low = [x for x in low if q in x.get("logicalPath", "").lower() or q in x.get("provenance", "").lower()]
         return {
-            "uniqueScripts": health.get("uniqueScripts", 0),
-            "averageReadability": health.get("averageReadability", 0.0),
+            **self._health_summary(),
+            "filterScope": scope,
             "totalAnonLocals": health.get("totalAnonLocals", 0),
-            "provenanceCounts": health.get("provenanceCounts") or {},
-            "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
             "familyResolution": (self._meta("networkArchitecture", {}) or {}).get("familyResolution") or {},
             "missingOrFallback": missing[:lim],
             "lowReadabilityCritical": low[:lim],
@@ -1922,7 +2168,7 @@ class GameRefIndex:
         fn_outline = []
         path = self._safe_readable_path(node.get("readableFile"))
         if path is not None:
-            body = path.read_text(encoding="utf-8", errors="replace").splitlines()[self.header_lines:]
+            body = _source_lines(path.read_text(encoding="utf-8", errors="replace"))[self.header_lines:]
             fn_re = re.compile(r"^\s*(?:local\s+)?function\s+([A-Za-z_][A-Za-z0-9_.:]*)\s*\(([^)\r\n]{0,100})\)")
             for idx, line in enumerate(body, 1):
                 m = fn_re.match(line)
@@ -1936,6 +2182,7 @@ class GameRefIndex:
             "logicalPath": node["logicalPath"],
             "className": node.get("className"),
             "readableFile": node.get("readableFile"),
+            **{key: node[key] for key in ("runtimeClones", "runtimeCloneOf") if key in node},
             "context": hinfo.get("context"),
             "executionContext": an.get("executionContext"),
             "isLibrary": hinfo.get("isLibrary"),
@@ -2113,6 +2360,36 @@ class GameRefIndex:
             })
         return {"total": len(packets), "returned": len(rows), "note": self._meta("packetNote", ""), "packets": rows}
 
+    def get_keybinds(self, query: str = "", limit: int = 40) -> dict:
+        table = self._meta("keybinds", {}) or {}
+        rows = table.get("rows", [])
+        q = query.strip().lower()
+        if q:
+            rows = [r for r in rows if q in json.dumps(r, ensure_ascii=False).lower()]
+        selected = rows[:max(1, min(int(limit), 100))]
+        return {"query": query, "total": len(rows), "returned": len(selected),
+                "rows": selected, "deviceOnlyCount": table.get("deviceOnlyCount", 0)}
+
+    def get_prompts(self, query: str = "", limit: int = 40) -> dict:
+        table = self._meta("prompts", {}) or {}
+        rows = table.get("rows", [])
+        q = query.strip().lower()
+        if q:
+            rows = [r for r in rows if q in json.dumps(r, ensure_ascii=False).lower()]
+        selected = rows[:max(1, min(int(limit), 100))]
+        return {"query": query, "total": len(rows), "returned": len(selected), "rows": selected,
+                "kindCounts": table.get("kindCounts", {}), "instanceCount": table.get("instanceCount", 0)}
+
+    def get_animation_hooks(self, query: str = "", limit: int = 40) -> dict:
+        """Animation marker/keyframe hooks: script, line, marker name, animation, first remote or call in the handler."""
+        hooks = self._meta("animationHooks", []) or []
+        q = query.strip().lower()
+        if q:
+            hooks = [h for h in hooks if q in " ".join(str(h.get(k, "")) for k in ("path", "marker", "animation", "calls")).lower()]
+        lim = max(1, min(int(limit), 100))
+        rows = [{k: h.get(k) for k in ("path", "line", "marker", "animation", "calls")} for h in hooks[:lim]]
+        return {"query": query, "total": len(hooks), "returned": len(rows), "hooks": rows}
+
     def get_anti_cheat_map(self, category: str = "", side: str = "", query: str = "", limit: int = 40) -> dict:
         """Client/server integrity checks (Kick, property watchers, Heartbeat watchdogs, hook traps, nonces)."""
         table = self._meta("antiCheat", {}) or {}
@@ -2201,7 +2478,7 @@ class GameRefIndex:
             return None
         offsets = self._line_offsets(path)
         if offsets is None:
-            body = path.read_text(encoding="utf-8", errors="replace").splitlines()[self.header_lines:]
+            body = _source_lines(path.read_text(encoding="utf-8", errors="replace"))[self.header_lines:]
             total = len(body)
             s = max(1, int(start))
             e = min(total, max(s, min(int(end), s + MAX_SLICE_LINES - 1)))
@@ -2227,10 +2504,8 @@ class GameRefIndex:
         text = "\n".join(f"{ln:5d}: {rows[ln - s][:200]}" for ln in range(s, e + 1))
         return {"script": node["logicalPath"], "startLine": s, "endLine": e, "text": text}
 
-    _ODD_BREAKS = (b"\x0b", b"\x0c", b"\x1c", b"\x1d", b"\x1e", b"\xc2\x85", b"\xe2\x80\xa8", b"\xe2\x80\xa9")
-
     def _line_offsets(self, path: Path):
-        """Cached byte offsets of line starts (plus EOF); None when str.splitlines semantics differ from '\\n' splitting."""
+        """Cache line starts for LF/CRLF files. Bare CR uses universal newline decoding."""
         cache = self.__dict__.setdefault("_line_offset_cache", collections.OrderedDict())
         try:
             st = path.stat()
@@ -2242,7 +2517,7 @@ class GameRefIndex:
             return cache[key]
         data = path.read_bytes()
         offsets = None
-        if data.count(b"\r") == data.count(b"\r\n") and not any(b in data for b in self._ODD_BREAKS):
+        if data.count(b"\r") == data.count(b"\r\n"):
             parts = data.split(b"\n")
             if parts and parts[-1] == b"":
                 parts.pop()

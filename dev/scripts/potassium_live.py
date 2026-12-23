@@ -240,23 +240,18 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def stage_input(live, stage):
+def stage_input(live, stage, file_hashes=None, pending=None):
     """Build a compacted, immutable-sources native input under `stage`. Returns (scripts, remotes)."""
     scripts = compact_scripts(read_jsonl(live / "manifest.partial.jsonl"))
     remotes = compact_remotes(read_jsonl(live / "remotes.partial.jsonl"))
     stage.mkdir(parents=True, exist_ok=True)
     for sub in ("sources", "bytecode"):
         (stage / sub).mkdir(exist_ok=True)
-    meta = {}
-    meta_path = live / "manifest.json"
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
-        except ValueError:
-            meta = {}
+    meta = read_json(live / "manifest.json")
     meta.update({"schemaVersion": 2, "format": "potassium-native-export", "formatVersion": 1})
     write_atomic(stage / "manifest.json", dumps(meta) + "\n")
     kept = []
+    staged_files = set()
     for record in scripts:
         for field in ("sourceFile", "bytecodeFile"):
             rel = record.get(field)
@@ -268,10 +263,19 @@ def stage_input(live, stage):
                 continue
             src, dst = live / rel, stage / rel
             if not src.is_file():
+                if pending is not None:
+                    pending.add(src)
                 record.pop(field, None)  # file not flushed yet; treat as not available this generation
                 continue
-            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
-                shutil.copyfile(src, dst)
+            if dst in staged_files:
+                continue
+            staged_files.add(dst)
+            # Paths may be reused after a reset, even for different data of the same size.
+            data = src.read_bytes()
+            if not dst.is_file() or dst.read_bytes() != data:
+                dst.write_bytes(data)
+            if file_hashes is not None:
+                file_hashes[rel] = hashlib.sha256(data).digest()
         if record.get("status") == "decompiled" and not record.get("sourceFile"):
             continue  # source still being written; picked up next generation
         kept.append(record)
@@ -299,6 +303,10 @@ def run_exe(exe, args, log, capture=None):
 
 ABORTED = "aborted"
 OVERLAY_INTERVAL = 5.0  # seconds between evidence-overlay writes (evidence-only changes never rebuild)
+# Rebuild debounce: a burst of new scripts builds one gen-N once no new data has arrived for REBUILD_QUIET_S.
+# Continuous traffic still builds every REBUILD_MAX_WAIT_S (LiveReceiver.step, dirty_since check).
+REBUILD_QUIET_S = 1.0
+REBUILD_MAX_WAIT_S = 15.0
 
 
 SESSION_CAP = 32  # per-session totals kept in the carry; older ones fold into one "older" bucket
@@ -404,49 +412,91 @@ def write_evidence_overlay(live, out, place_id, session, log=None):
     return rev
 
 
-def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None):
+def session_digest(session):
+    return hashlib.sha256(session.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None, build_cache=None, follow_base=None):
     stage = out / "_stage"
-    scripts, remotes = stage_input(live, stage)
+    fingerprint = {}
+    pending = set()
+    scripts, remotes = stage_input(live, stage, fingerprint, pending)
+    if build_cache is not None:
+        build_cache["pending"] = pending
     stream = read_jsonl(live / "evidence.partial.jsonl")
     shape_per, merged, time_per, merged_time, folded = carry_totals(out, place_id, session, stream)
     merged_listeners = compact_listeners(listener_base(out, place_id) + stream)
     write_atomic(stage / "live-evidence.json", dumps(evidence_doc(merged, merged_listeners, merged_time)) + "\n")
-    # The agent may have restarted between the caller's identity read and staging: never publish such a mixed generation.
-    meta = read_json(live / "manifest.json")
-    now_session = meta.get("session") if isinstance(meta.get("session"), str) else read_json(live / "live-status.json").get("session")
-    manifest = live / "manifest.partial.jsonl"
-    now_size = manifest.stat().st_size if manifest.is_file() else -1
-    if (expected_session is not None and now_session != expected_session) or (expected_size is not None and 0 <= now_size < expected_size):
+
+    def restarted():
+        if follow_base is not None:
+            followed = resolve_follow(follow_base)
+            if followed is not None and followed != live:
+                return True
+        now_session, now_place, _ = agent_identity(live)
+        if follow_base is not None and now_place is not None and now_place != place_id:
+            return True
+        if expected_session is not None and now_session != expected_session:
+            return True
+        if expected_size is None or expected_size < 0:
+            return False
+        try:
+            return (live / "manifest.partial.jsonl").stat().st_size < expected_size
+        except OSError:
+            return True
+
+    if restarted():
         log("agent restarted while staging; generation discarded")
         return ABORTED
     if not scripts and not remotes:
         return None
+    published = read_json(out / "live-status.json")
+    if build_cache is not None:
+        # Only reuse an intact generation published by this receiver. Include folded
+        # evidence and metadata, so a repeated journal line cannot hide a real change.
+        for filename in ("manifest.json", "manifest.partial.jsonl", "remotes.partial.jsonl", "live-evidence.json"):
+            fingerprint[filename] = hashlib.sha256((stage / filename).read_bytes()).digest()
+        previous_name = build_cache.get("workspace")
+        if (not suppress_diff and previous_name and published.get("workspace") == previous_name
+                and (out / previous_name).is_dir() and published.get("evidenceRev") == published.get("evidenceFolded")
+                and build_cache["identity"] == (live, session, place_id, fingerprint)):
+            log("compacted input unchanged; keeping current generation")
+            return None
     number = next_generation(out)
     name = f"gen-{number:06d}"
     target = out / name
     ok = run_exe(exe, ["--convert-native", "--no-tovek-update", stage, target], log)
+    if ok and restarted():
+        log("agent restarted during conversion; generation discarded")
+        shutil.rmtree(target, ignore_errors=True)
+        return ABORTED
     if not ok:
         shutil.rmtree(target, ignore_errors=True)
-        return None
+        return False  # distinguish conversion failure from empty or unchanged input
     snapshot = stage / "live-evidence.json"
     if snapshot.is_file():
         try:
             shutil.copyfile(snapshot, target / "live-evidence.json")  # reproducible --reindex of this generation
         except OSError:
             pass
-    previous = out / f"gen-{number - 1:06d}"
-    if suppress_diff:
-        where = place_id if place_id is not None else "unknown"
-        write_atomic(out / "live-diff.md", f"New server session (reset); diff against the previous session suppressed. placeId: {where}.\n")
-    elif previous.is_dir():
-        # convert-native already analysed this generation; a second full analysis (--reindex --previous)
-        # roughly doubled build time, so only the cheap graph diff is computed here.
-        run_exe(exe, ["--diff", previous, target, "--md"], log, capture=out / "live-diff.md")
+    # A crash may leave a higher numbered directory that readers never saw.
+    # Use disk order for allocation only. Never follow an arbitrary status path.
+    prior = published.get("generation")
+    previous = None
+    if type(prior) is int and 0 < prior < number and published.get("workspace") == f"gen-{prior:06d}":
+        previous = out / f"gen-{prior:06d}"
+    pending_diff = target / ".live-diff.pending"
+    has_diff = False
+    compare = not suppress_diff and previous is not None and previous.is_dir()
+    if compare:
+        # Keep the published diff intact until the slow subprocess has finished.
+        has_diff = run_exe(exe, ["--diff", previous, target, "--md"], log, capture=pending_diff)
     # agentRoot lets the MCP server find the agent's probe/ mailbox (see dev/LIVE-MODE.md "Live probes").
     status = {"generation": number, "workspace": name, "scripts": len(scripts), "remotes": len(remotes), "agentRoot": str(Path(live).resolve())}
     # Deterministic session facts for the MCP / TUI (no timestamps): short session id, place, reset count, why this generation exists.
     if session:
         status["session"] = str(session)[:8]
+        status["sessionDigest"] = session_digest(str(session))
     if place_id is not None:
         status["placeId"] = place_id
     status["resets"] = resets
@@ -463,20 +513,45 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     rev = read_json(out / "live-status.json").get("evidenceRev")
     rev = rev if isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0 else 0
     status["evidenceRev"] = status["evidenceFolded"] = rev
+    if restarted():
+        log("agent restarted before publication; generation discarded")
+        shutil.rmtree(target, ignore_errors=True)
+        return ABORTED
+    if suppress_diff:
+        where = place_id if place_id is not None else "unknown"
+        write_atomic(out / "live-diff.md", f"New server session (reset); diff against the previous session suppressed. placeId: {where}.\n")
+    elif has_diff:
+        pending_diff.replace(out / "live-diff.md")
+    elif compare or (out / "live-diff.md").exists():
+        # MCP reads this path independently of the generation directory.
+        cause = "comparison failed" if compare else "previous generation missing"
+        write_atomic(out / "live-diff.md", f"Diff unavailable for {name} ({cause}).\n")
     write_atomic(out / "live-status.json", dumps(status) + "\n")
     if place_id is not None and isinstance(staged, list):
         # Evidence survives agent resets for the same place; analyzer matches it by path.
         write_carry(out, place_id, session, shape_per, staged, staged_listeners, time_per, staged_timing, folded)
     for old in sorted(out.glob("gen-[0-9][0-9][0-9][0-9][0-9][0-9]"))[:-keep]:
         shutil.rmtree(old, ignore_errors=True)  # best effort: a reader may still hold a file open
+    if build_cache is not None:
+        build_cache.update(workspace=name, identity=(live, session, place_id, fingerprint))
     return status
 
 
-def signature(live):
+def signature(live, meta=None):
+    # Only the last component can be applied as an evidence overlay.
     parts = []
     for name in ("manifest.partial.jsonl", "remotes.partial.jsonl", "evidence.partial.jsonl"):
         path = live / name
-        parts.append(path.stat().st_size if path.is_file() else -1)
+        try:
+            stat = path.stat()
+            parts.append((stat.st_size, stat.st_mtime_ns))
+        except FileNotFoundError:
+            parts.append(None)
+    # Reuse the identity read. Equal metadata must not reset a failed build's
+    # retry budget just because the writer touched or reformatted the file.
+    if meta is None:
+        meta = read_json(live / "manifest.json")
+    parts.insert(-1, dumps(meta) if meta else None)
     return tuple(parts)
 
 
@@ -521,6 +596,24 @@ def resolve_follow(base):
     return candidate if candidate.is_dir() else None
 
 
+def agent_identity(live, meta=None):
+    if meta is None:
+        meta = read_json(live / "manifest.json")
+    status = read_json(live / "live-status.json")
+    session = meta.get("session") if isinstance(meta.get("session"), str) else None
+    if session is None and isinstance(status.get("session"), str):
+        session = status["session"]
+    same = status.get("session") == session
+    place = meta.get("placeId")
+    if place is None and same:
+        place = status.get("placeId")
+    # A status left by the previous session cannot establish place or readiness.
+    phase = None
+    if session is not None:
+        phase = status["phase"] if same and isinstance(status.get("phase"), str) else "initial"
+    return session, place, phase
+
+
 class LiveReceiver:
     """Polling state machine. `step(now)` does the bookkeeping and at most one build; tests drive it with a fake clock."""
 
@@ -528,6 +621,8 @@ class LiveReceiver:
         self.base, self.live, self.out, self.exe, self.keep = Path(base), Path(base), out, exe, keep
         self.quiet, self.max_wait, self.log, self.once = quiet, max_wait, log, once
         self.build = build or build_generation
+        self.build_cache = {}
+        self.retry_at = None
         self.overlay_interval = overlay_interval
         self.last_overlay = None
         self.overlays = 0
@@ -546,58 +641,73 @@ class LiveReceiver:
     def _begin_reset(self, now, text):
         self.resets += 1
         self.pending_reset = True
+        self.build_cache.clear()
+        self.retry_at = None
         self.waiting, self.wait_start = True, now
         self.built = None
         self.dirty_since = None
         self.log(f"agent reset: {text}, waiting for initial scan")
 
-    def _identity(self):
-        meta = read_json(self.live / "manifest.json")
-        status = read_json(self.live / "live-status.json")
-        session = meta.get("session") if isinstance(meta.get("session"), str) else None
-        if session is None and isinstance(status.get("session"), str):
-            session = status["session"]
-        place = meta.get("placeId", status.get("placeId"))
-        phase = None
-        if session is not None:
-            # A status left by the previous session is not proof the new scan finished.
-            same = status.get("session") == session and isinstance(status.get("phase"), str)
-            phase = status["phase"] if same else "initial"
-        return session, place, phase
-
     def step(self, now):
         followed = resolve_follow(self.base)
         if followed is not None and followed != self.live:
             self.live = followed
+            self.place_id = None
             self.session, self.prev_size, self.seen = None, None, None
             self._begin_reset(now, f"following {followed.name}")
-        current = signature(self.live)
-        session, place, phase = self._identity()
-        if place is not None:
-            self.place_id = place
-        size = current[0]
+        meta = read_json(self.live / "manifest.json")
+        current = signature(self.live, meta)
+        session, place, phase = agent_identity(self.live, meta)
+        size = current[0][0] if current[0] else -1
         shrank = self.prev_size is not None and size >= 0 and size < self.prev_size
         changed_session = session is not None and self.session is not None and session != self.session
+        # A fresh receiver has no in-memory identity. Compare against the
+        # published session and place before choosing a diff baseline.
+        if self.seen is None and not self.pending_reset:
+            published = read_json(self.out / "live-status.json")
+            old_session, old_place = published.get("session"), published.get("placeId")
+            # Older publications only have the display prefix.
+            digest = published.get("sessionDigest")
+            same_session = (session_digest(session) == digest if digest and session
+                            else old_session == (session or "")[:8])
+            if (old_session and not same_session) or (old_place is not None and old_place != place):
+                self._begin_reset(now, "published session or place changed")
         if changed_session or shrank:
             self._begin_reset(now, f"new session {str(session)[:8]}" if changed_session else "manifest shrank")
+        elif place is not None and place != self.place_id and self.seen is not None:
+            self._begin_reset(now, "place changed")
+        if place is not None or changed_session or shrank:
+            self.place_id = place
         if session is not None:
             self.session = session
         self.prev_size = size
+        # A late file can arrive after the final journal append. Poll only
+        # unresolved paths and debounce their arrival like a manifest change.
+        pending = self.build_cache.get("pending")
+        if pending and any(path.is_file() for path in pending):
+            self.build_cache.pop("pending")
+            self.built = self.seen = None
+        # New structural input gets its own attempt budget. Evidence alone must
+        # never revive an exhausted conversion or publish over the old workspace.
+        if self.seen is None or current[:-1] != self.seen[:-1]:
+            self.retry_at = None
         if current != self.seen:
             self.seen, self.last_change = current, now
+        if self.retry_at is not None and now < self.retry_at:
+            return None
         if self.wait_start is None:
             self.wait_start = now
-        # Only manifest/remotes changes need a rebuild once a generation exists; evidence alone goes through the overlay.
-        key = slice(None) if self.built is None else slice(0, 2)
-        dirty = current[key] != (self.built or ())[key] and current != (-1, -1, -1)
-        self.dirty_since = (self.dirty_since or now) if dirty else None
+        # Only manifest, metadata or remotes changes need a rebuild once a generation exists; evidence alone goes through the overlay.
+        key = slice(None) if self.built is None else slice(0, -1)
+        dirty = current[key] != (self.built or ())[key] and any(current)
+        self.dirty_since = (now if self.dirty_since is None else self.dirty_since) if dirty else None
         if not dirty:
             if (self.built is not None and not self.once and not self.waiting and not self.pending_reset
-                    and current[2] != self.built[2] and now - (self.last_overlay if self.last_overlay is not None else -1e9) >= self.overlay_interval):
+                    and current[-1] != self.built[-1] and now - (self.last_overlay if self.last_overlay is not None else -1e9) >= self.overlay_interval):
                 self.last_overlay = now
                 if write_evidence_overlay(self.live, self.out, self.place_id, self.session, self.log) is not None:
                     self.overlays += 1
-                    self.built = current[:2] + (current[2],)  # evidence size now reflected by the overlay
+                    self.built = current  # evidence revision now reflected by the overlay
             return None
         quiet_for = now - self.last_change
         if self.once:
@@ -614,9 +724,19 @@ class LiveReceiver:
         self.dirty_since = None
         status = self.build(self.live, self.out, self.exe, self.keep, self.log, suppress_diff=self.pending_reset, session=self.session,
                             place_id=self.place_id, resets=self.resets, reason="reset" if self.pending_reset else "update",
-                            expected_session=self.session, expected_size=current[0])
+                            expected_session=self.session, expected_size=size,
+                            **({"build_cache": self.build_cache, "follow_base": self.base} if self.build is build_generation else {}))
         if status == ABORTED:
             return None  # stay dirty; the next step sees the new session/size and starts the reset normally
+        if status is False and not self.once:
+            if self.retry_at is None:
+                self.retry_at = now + max(1.0, self.quiet)
+                self.log("conversion failed; retrying once")
+            else:
+                self.retry_at = float("inf")
+                self.log("conversion failed twice; waiting for changed input")
+            return None
+        self.retry_at = None
         self.built = current
         self.waiting = False
         if status:
@@ -736,8 +856,8 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True, help="Output folder for generations")
     parser.add_argument("--exe", type=Path, required=True, help="potassium-rojo-tui.exe")
     parser.add_argument("--ws-port", type=int, default=0, help="Optional loopback WebSocket port (0 = off)")
-    parser.add_argument("--quiet", type=float, default=1.0, help="Seconds without new data before rebuilding")
-    parser.add_argument("--max-wait", type=float, default=15.0, help="Rebuild at least this often while data keeps streaming")
+    parser.add_argument("--quiet", type=float, default=REBUILD_QUIET_S, help="Seconds without new data before rebuilding")
+    parser.add_argument("--max-wait", type=float, default=REBUILD_MAX_WAIT_S, help="Rebuild at least this often while data keeps streaming")
     parser.add_argument("--interval", type=float, default=0.5, help="Polling interval for file changes")
     parser.add_argument("--keep", type=int, default=3, help="Generations to retain")
     parser.add_argument("--once", action="store_true", help="Build one generation and exit")

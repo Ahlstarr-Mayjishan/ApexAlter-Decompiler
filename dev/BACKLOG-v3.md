@@ -38,23 +38,23 @@ and a real DisplayName reached `WORLD-TREE` in a user export.
 
 | # | Item | Status | What is missing | Exporter change | Effort |
 |---|---|---|---|---|---|
-| P0-1 | Clone dedup with `clones: N` | partial | `graph.py:_classify_runtime_clones` already hides clones from graph/XREF/PROTOCOL/surface; `readable/` still writes every `~N` clone, DATA-SCHEMAS repeats clones, no `clones: N` on the canonical node | no | M |
-| P0-2 | `_ref/KEYBINDS.md` | missing | section lives inside INTERACTION-SURFACE and is cut at the budget on large games; `_G.Settings.Keybinds` and `Prompts.KeyCode` not extracted | no | S-M |
-| P0-3 | `_ref/PROMPTS.md` | missing | no HoldDuration/GamepadOnlyHold/Checks parsing; needs a ClientHoldTween vs ServerChannelled rule | partial | M |
-| P0-4 | `_ref/PATH-MAP.tsv` + service prefix for orphans | missing | graph nodes already hold paths/class; add line counts; orphans such as `readable/Main.luau` exist | no | S |
-| P1-5 | `_ref/LIVE-ATTRIBUTES.md` | partial | static previews cover LocalPlayer/Character/Players/RS/Workspace only; needs a Live `attributes` probe and MCP tool, under the privacy rule | yes | M-L |
-| P1-6 | PROTOCOL real types + state payload samples | mostly done (Waves 13-18) | `Instance<Folder>` notation, residual `?` slots; payload *shapes* with domain summaries for whitelisted state remotes, never raw payloads | Live only | S / M |
-| P1-7 | DATA-SCHEMAS truncation | partial | `data_schemas.py` slices values mid-bracket (`[:36]`, `[:42]`); needs a display-field blocklist, bracket-balanced trimming and sub-pages | no | S |
-| P1-8 | `_ref/WEAPON-ITEM-MATRIX.md` | missing | parse `*/Settings` ModuleScripts with the data_schemas extractors; discover roots by schema, not by name | no | M |
-| P2-9 | `_ref/LIGHTING-FX.md` | missing | exporter reads only Value/Configuration under Lighting; needs property and Atmosphere/PostEffect capture | yes | M-L |
-| P2-10 | `--merge-snapshots` | missing | merge layer for manifests and sources, conflict policy, `observedInPlaceIds` | no (Live needs a place tag) | L |
-| P2-11 | `--install-mcp <parent-dir>` | missing | `--setup-mcp <workspace>` exists (`mcp_setup.rs`); write `--mcp <subfolder>` into the parent | no | S |
+| P0-1 | Clone dedup with `clones: N` | PARTIAL | `readable/`, PATH-MAP and DATA-SCHEMAS still list clones; no `clones: N` on the canonical node | no | M |
+| P0-2 | `_ref/KEYBINDS.md` | IN PROGRESS (branch `claude/keybinds`) | section lives inside INTERACTION-SURFACE and is cut at the budget on large games; `_G.Settings.Keybinds` and `Prompts.KeyCode` not extracted | no | S-M |
+| P0-3 | `_ref/PROMPTS.md` | MISSING | no HoldDuration/GamepadOnlyHold/Checks parsing; needs a ClientHoldTween vs ServerChannelled rule | partial | M |
+| P0-4 | `_ref/PATH-MAP.tsv` + service prefix for orphans | DONE | None (`render.py:path_map_tsv` and MCP resource) | no | S |
+| P1-5 | `_ref/LIVE-ATTRIBUTES.md` | PARTIAL | Live `attributes` probe and MCP tool (only the exporter `privacyPreview` exists); must follow the privacy rule | yes | M-L |
+| P1-6 | PROTOCOL real types + state payload samples | PARTIAL | `Instance<Class>` notation outside Remote Spy (`liveArgShapes` is already fused) | Live only | S / M |
+| P1-7 | DATA-SCHEMAS truncation | DONE | None (`data_schemas.py:trim_balanced` and `dataschemas/schema-N.md`) | no | S |
+| P1-8 | `_ref/WEAPON-ITEM-MATRIX.md` | MISSING | parse `*/Settings` ModuleScripts with the data_schemas extractors; discover roots by schema, not by name | no | M |
+| P2-9 | `_ref/LIGHTING-FX.md` | MISSING | exporter reads only Value/Configuration under Lighting; needs property and Atmosphere/PostEffect capture | yes | M-L |
+| P2-10 | `--merge-snapshots` | MISSING | merge layer for manifests and sources, conflict policy, `observedInPlaceIds` | no (Live needs a place tag) | L |
+| P2-11 | `--install-mcp <parent-dir>` | DONE | None (`potassium_rojo_tui.rs:391`, DEV.md) | no | S |
 
 ## Engineering debt (review notes, 2026-12-13)
 
 | Item | Verdict | Reason / next step |
 |---|---|---|
-| MCP tool surface and schema text too large for clients with small tool-schema budgets | ADOPT (measure first) | Measure the `tools/list` byte size per tool, set a budget, shorten the longest descriptions (`get_remote_protocol`, `get_protocol`, `live_watch`) and keep `render.MCP_VISIBLE_TOOLS` pinned |
+| MCP tool surface and schema text too large for clients with small tool-schema budgets | DONE | Measured 2026-12-19: 14 tools, 14,870 B. Budget pinned by the `TOOLS_LIST_MAX_BYTES` test (16,000 B). `render.MCP_VISIBLE_TOOLS` stays pinned |
 | Live-fusion helpers kept byte-identical in `potassium_ref_pkg/surface.py` and `potassium_ref_query_pkg/index.py` | ADOPT | Move them to one module embedded in both bundles (both lists in `dev/src/bin/tui/reference.rs`), import it from both packages and replace the parity test with an embed test |
 | Live Mode rebuilds the whole graph (~40 s) when new scripts arrive | DEFERRED | Already evaluated (see AGENTS.md: incremental `build_graph`); real incrementality needs a dependency-graph rewrite of the resolve passes. A cheaper option is to coalesce new-script rebuilds behind a longer debounce |
 | Cross-file arg typing through ModuleScript/`require`/OOP wrappers | REJECTED unless new evidence | Wave 14 typed 0 extra slots on 3 games (branch `claude/wave14-rejected`); re-open only after classifying unknown slots on 2+ games shows this shape |
@@ -63,16 +63,16 @@ and a real DisplayName reached `WORLD-TREE` in a user export.
 
 ## Review findings (user, 2026-12-13), checked on current code
 
-| # | Finding | On current code | Cause | Exporter | Effort |
-|---|---|---|---|---|---|
-| R1 | ANTI-CHEAT-MAP noise and a `Server` column that is always 0 | partly: clone repeats gone (459 -> 247); filters drop it to 45 (live 331 -> 58, BSS 210 -> 14, KL 959 -> 166); real `Kick` enforcement is about 1 per game | `anticheat.py:build_anti_cheat_map` never marks a finding as server; the header counts ModuleScripts | no | S counter/filters, M confidence tiers (keep a collapsed low-confidence count) |
-| R2 | Struct attribute values missing; attributes cut A-Z | yes | `data_schemas.py:render_world_tree_markdown` `[:18]`, `render.py:_fmt_attr_map` `[:14]`; exporter `safeAttributePreview` returns `typeof()` for structs; WORLD-TREE is at 9,880/10,000 bytes | yes (struct formatting) | S render (prefix groups, `_ref/worldtree/attrs-N.md`), S-M exporter |
-| R3 | `RegisterKeybind` wrappers and the `_G`/`shared` state bus | yes | no extractor for keybind wrappers; `_G.X` writes only resolve calls (`analyzer.py` ~345-390) | no | M (registrations: user export 42; `_G` keys written 14/65/0) |
-| R4 | BindableEvent two-hop flows, tag provenance, RemoteFunction returns, unresolved `OnClientInvoke` | yes | bindables found by name (`Instance.new` + `.Name`, then `FindFirstChild`); `surface.py` ~443 drops tag lines; the exporter's `getfenv` gives no script for the invoke binding | invoke fallback only | join M-L (per-handler scope), provenance S-M, return types M with low value (about 2 typable sites per game) |
-| R5 | HTML entities and account names | entities inside code spans already fixed (`model.py:fix_code_spans`); still outside code (107-210 lines per game); names: see the privacy rule | dotted paths and WORLD-TREE skip `normalize_logical_path` | worldTree name skip | S entities, M names |
-| R6 | PartCache junk in WORLD-TREE; PlayerStorage and LootTable archetypes missing | yes | `Debris/Guns` (1,500 children) leads the page; `worldTree` is Workspace-only; no part positions | PlayerStorage, positions | S collapse by child count/name, M exporter |
-| R7 | UI buttons without paths; no SurfaceGui/BillboardGui readouts | yes | `render.py` ~521 prints text only though `uiButtons[].path` exists; UI snapshot covers PlayerGui/StarterGui only | readouts | S paths, M readouts (text redacted) |
-| R8 | No animation event hooks table | yes | no `GetMarkerReachedSignal`/`KeyframeReached` handling | no | S table (user export 13 marker hooks, KL 2, BSS 0), M downstream links |
+| # | Status | Finding | On current code | Cause | Exporter | Effort |
+|---|---|---|---|---|---|---|
+| R1 | DONE (tiers missing) | ANTI-CHEAT-MAP noise and a `Server` column that is always 0 | partly: clone repeats gone (459 -> 247); filters drop it to 45 (live 331 -> 58, BSS 210 -> 14, KL 959 -> 166); real `Kick` enforcement is about 1 per game | `anticheat.py:build_anti_cheat_map` never marks a finding as server; the header counts ModuleScripts | no | S counter/filters, M confidence tiers (keep a collapsed low-confidence count) |
+| R2 | DONE | Struct attribute values missing; attributes cut A-Z | yes | `data_schemas.py:render_world_tree_markdown` `[:18]`, `render.py:_fmt_attr_map` `[:14]`; exporter `safeAttributePreview` returns `typeof()` for structs; WORLD-TREE is at 9,880/10,000 bytes | yes (struct formatting) | S render (prefix groups, `_ref/worldtree/attrs-N.md`), S-M exporter |
+| R3 | PARTIAL | `RegisterKeybind` wrappers and the `_G`/`shared` state bus | yes | no extractor for keybind wrappers; `_G.X` writes only resolve calls (`analyzer.py` ~345-390) | no | M (registrations: user export 42; `_G` keys written 14/65/0) |
+| R4 | MISSING | BindableEvent two-hop flows, tag provenance, RemoteFunction returns, unresolved `OnClientInvoke` | yes | bindables found by name (`Instance.new` + `.Name`, then `FindFirstChild`); `surface.py` ~443 drops tag lines; the exporter's `getfenv` gives no script for the invoke binding | invoke fallback only | join M-L (per-handler scope), provenance S-M, return types M with low value (about 2 typable sites per game) |
+| R5 | DONE | HTML entities and account names | entities inside code spans already fixed (`model.py:fix_code_spans`); still outside code (107-210 lines per game); names: see the privacy rule | dotted paths and WORLD-TREE skip `normalize_logical_path` | worldTree name skip | S entities, M names |
+| R6 | PARTIAL | PartCache junk in WORLD-TREE; PlayerStorage and LootTable archetypes missing | yes | `Debris/Guns` (1,500 children) leads the page; `worldTree` is Workspace-only; no part positions | PlayerStorage, positions | S collapse by child count/name, M exporter |
+| R7 | PARTIAL | UI buttons without paths; no SurfaceGui/BillboardGui readouts | yes | `render.py` ~521 prints text only though `uiButtons[].path` exists; UI snapshot covers PlayerGui/StarterGui only | readouts | S paths, M readouts (text redacted) |
+| R8 | IN PROGRESS (PR #63, `animhooks.py`) | No animation event hooks table | yes | no `GetMarkerReachedSignal`/`KeyframeReached` handling | no | S table (user export 13 marker hooks, KL 2, BSS 0), M downstream links |
 
 ## Wave 20 analyzer half (done)
 
@@ -106,3 +106,26 @@ The exporter (`-- PRIVACY-BEGIN` block) and the analyzer (`potassium_ref_pkg/pri
 4. **Exporter and Live capture**: P1-5, P1-6 payload shapes, P2-9, R2 struct formatting,
    R6 PlayerStorage and part positions, R7 world readouts, R4 `OnClientInvoke` fallback.
 5. P2-10 `--merge-snapshots`. Last or skipped: R4 return-type inference.
+
+## Status audit (2026-12-19)
+
+Checked against origin/master `9031d37`. Statuses above come from this audit.
+
+Verdant, old → current:
+
+- WORLD-TREE: 9,880 → 9,183 B
+- Anti-cheat findings: 459 → 54
+- DATA-SCHEMAS: 9,756 → 7,905 B
+
+Impact:
+
+- Clones: King Legacy 493 of 1,650 (30%); Verdant 152 of 847.
+- Prompts: King Legacy 119 references, 6 HoldDuration; Verdant 78 references, 11 HoldDuration.
+
+Next five, ranked:
+
+1. P0-3 PROMPTS.md (after P0-2 keybinds).
+2. P0-1 clone dedup (after P0-2 keybinds).
+3. Live rebuild debounce (no conflicts, S).
+4. R1 enforcement tiers (no conflicts, M).
+5. Live-fusion shared module (after P0-2 keybinds).

@@ -793,6 +793,143 @@ return {}
         # Reassigned and conditional globals MUST remain unresolved.
         self.assertEqual(analysis["requireSites"], 4)
 
+    def test_trace_exact_clone_alias_precedes_fuzzy_neighbors(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        graph = TypedGraph({
+            "nodes": [dict(id=sid, className="ModuleScript", logicalPath="Modules/Copy" + sid)
+                      for sid in ("1", "222", "2220", "333", "3330", "end")],
+            "dedup": {"canonicalMap": {"222": "1", "333": "missing"}},
+            "edges": [dict(kind="require", source="1", target="end", line=9)],
+        })
+        for query in (" 222 ", "modules/copy222"):
+            self.assertEqual(graph.resolve_seeds(query), ["1"])
+            path = graph.find_shortest_path(query, "end")
+            self.assertEqual(path["source"], "Modules/Copy1")
+            self.assertEqual(path["evidence"][0]["scriptId"], "1")
+        for query in ("333", "Modules/Copy333"):
+            self.assertEqual(graph.resolve_seeds(query), [])
+        self.assertEqual(graph.resolve_seeds("2220"), ["2220"])
+        graph.graph["nodes"].append(dict(id="distinct", className="ModuleScript", logicalPath="Modules/Copy222"))
+        collision = TypedGraph(graph.graph)
+        self.assertEqual(collision.resolve_seeds("Modules/Copy222")[0], "distinct")
+        self.assertEqual(collision.resolve_seeds("222"), ["1"])
+
+    def test_trace_ambiguous_runtime_path_requires_explicit_id(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        path = "Workspace/M"
+        data = {
+            "nodes": [dict(id=sid, className="ModuleScript", logicalPath=path if sid.startswith("copy") else sid)
+                      for sid in ("a", "b", "copy1", "copy2", "end")],
+            "dedup": {"canonicalMap": {"copy2": "b", "copy1": "a"}},
+            "edges": [dict(kind="require", source="b", target="end", line=9)],
+        }
+        graph = TypedGraph(data)
+        for result in (graph.find_shortest_path(path, "end"), graph.find_shortest_path("end", path),
+                       graph.render_subgraph(path), graph.analyze_impact(path)):
+            self.assertFalse(result["found"])
+            self.assertEqual(result["candidateIds"], ["a", "b"])
+        self.assertTrue(graph.find_shortest_path("copy2", "end")["found"])
+        self.assertFalse(graph.find_shortest_path("copy1", "end")["found"])
+        data["dedup"]["canonicalMap"]["copy1"] = "b"
+        self.assertTrue(TypedGraph(data).find_shortest_path(path, "end")["found"])
+        data["nodes"].append(dict(id="variant", className="ModuleScript", logicalPath=path))
+        self.assertEqual(TypedGraph(data).analyze_impact(path)["candidateIds"], ["variant", "b"])
+
+    def test_trace_duplicate_exact_paths_do_not_guess_by_degree(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        path = "Modules/Shared"
+        nodes = [dict(id=sid, className="ModuleScript", logicalPath=path)
+                 for sid in ("d", "b", "c", "a")]
+        nodes.append(dict(id="end", className="ModuleScript", logicalPath="Modules/End"))
+        edges = [dict(kind="require", source="d", target="end", line=7),
+                 dict(kind="require", source="end", target="d", line=11)]
+        for ordered in (nodes, list(reversed(nodes))):
+            graph = TypedGraph({"nodes": ordered, "edges": edges})
+            for result in (graph.find_shortest_path(path, "end"), graph.find_shortest_path("end", path),
+                           graph.render_subgraph(" modules/SHARED "), graph.analyze_impact(path)):
+                self.assertFalse(result["found"])
+                self.assertEqual(result["candidateIds"], ["a", "b", "c", "d"])
+                self.assertEqual(result["candidateCount"], 4)
+            self.assertFalse(graph.find_shortest_path("a", "end")["found"])
+            route = graph.find_shortest_path("d", "end")
+            self.assertEqual(route["evidence"][0]["line"], 7)
+            self.assertFalse(route["usedUndirectedFallback"])
+            self.assertEqual(graph.resolve_seeds("Modules/End"), ["end"])
+
+    def test_trace_keeps_relative_dependencies_of_analyzed_clones(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        for sid, parent, value in (("template", "specials", 1), ("copy", "world", 2)):
+            self.fixture.add(sid, "Shared", parent, "return require(script.Parent.Config)")
+            self.fixture.add(sid + "_config", "Config", parent, f"return {value}")
+        self.fixture.add("consumer", "Consumer", "world", "return require(script.Parent.Shared)")
+        data = self.fixture.write().graph()
+        self.assertEqual(data["dedup"]["canonicalMap"]["copy"], "template")
+        graph = TypedGraph(data)
+        for query in ("copy", "Workspace/Shared"):
+            result = graph.find_shortest_path(query, "copy_config")
+            self.assertTrue(result["found"])
+            self.assertEqual(result["evidence"][0]["scriptId"], "copy")
+            self.assertFalse(graph.find_shortest_path(query, "template_config")["found"])
+        route = graph.find_shortest_path("consumer", "copy_config")
+        self.assertEqual([r["scriptId"] for r in route["evidence"]], ["consumer", "copy"])
+        self.assertTrue(graph.find_shortest_path("template", "template_config")["found"])
+
+    def test_trace_shared_state_sites_keep_instance_and_owner(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        for role, kind in (("writers", "write"), ("readers", "read"), ("listeners", "listen")):
+            graph = TypedGraph({
+                "nodes": [dict(id=k, className="ModuleScript", logicalPath=k) for k in ("copy", "original")],
+                "scripts": {"copy": {}, "original": {}},
+                "dedup": {"canonicalMap": {"copy": "original"}},
+                "stateBus": {"tags": [{"key": "Ready", role: [{"script": "original", "line": 8}]}]},
+            })
+            src, dst = ("copy", "tag:Ready") if role == "writers" else ("tag:Ready", "copy")
+            for start, end in ((src, dst), (dst, src)):
+                step = graph.find_shortest_path(start, end)["evidence"][0]
+                self.assertEqual((step["kind"], step["scriptId"], step["sharedSourceId"], step["line"]),
+                                 ("state_" + kind, "copy", "original", 8))
+                self.assertEqual(step["reversed"], start == dst)
+
+    def test_trace_proof_require_diamond(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        graph = TypedGraph({
+            "nodes": [dict(id=sid, className="ModuleScript", logicalPath=sid) for sid in ("a", "b", "base")],
+            "edges": [dict(kind="require", source="a", target="base", line=17),
+                      dict(kind="require", source="b", target="base")],
+        })
+        result = graph.find_shortest_path("a", "b", undirected=True)
+        self.assertFalse(result["usedUndirectedFallback"])
+        self.assertEqual([(step["scriptId"], step["line"], step["reversed"]) for step in result["evidence"]],
+                         [("a", 17, False), ("b", None, True)])
+        self.assertFalse(graph.find_shortest_path("a", "b", max_hops=1)["found"])
+
+    def test_trace_proof_source_lines_and_reverse_walk(self):
+        from potassium_ref_query_pkg.graph_ops import TypedGraph
+        graph = TypedGraph({
+            "nodes": [dict(id=sid, className=cls, logicalPath=path) for sid, cls, path in (
+                ("writer", "Script", "Writer"), ("reader", "ModuleScript", "Reader"),
+                ("listener", "LocalScript", "Listener"), ("event", "RemoteEvent", "Event"))],
+            "edges": [dict(kind="remote", source="reader", target="event", mode="send", api="Send", line=22),
+                      dict(kind="remote", source="listener", target="event", mode="listen", api="Listen", line=34)],
+            "protocol": [dict(id="event", commands=["OtherSite"])],
+            "stateBus": {"attributes": [dict(key="Ready", writers=[dict(script="writer", line=7)],
+                                              readers=[dict(script="reader", line=14)])]},
+        })
+        forward = graph.find_shortest_path("writer", "listener")
+        self.assertIn("Attribute: Ready --[read]--> Reader:14", forward["steps"][1])
+        self.assertIn("Event --[Listen]--> Listener:34", forward["steps"][3])
+        self.assertNotIn("OtherSite", forward["mermaid"])
+        self.assertEqual([(e["scriptId"], e["line"]) for e in forward["evidence"]],
+                         [("writer", 7), ("reader", 14), ("reader", 22), ("listener", 34)])
+        self.assertFalse(any(e["reversed"] for e in forward["evidence"]))
+        reverse = graph.find_shortest_path("listener", "writer")
+        self.assertTrue(reverse["usedUndirectedFallback"])
+        self.assertTrue(all(e["reversed"] for e in reverse["evidence"]))
+        self.assertEqual([e["walkTo"] for e in reverse["evidence"]], ["event", "reader", "attr:Ready", "writer"])
+        self.assertEqual(graph.find_shortest_path("reader", "reader")["evidence"], [])
+        self.assertEqual(graph.find_shortest_path("writer", "listener"), forward)
+
     def test_cross_module_call_graph_flows_and_spy_log(self):
         self.fixture.add("swingmod", "SwingMod", "specials", "local M = {} function M.DoSwing(v) end return M")
         source = '''local UIS = game:GetService("UserInputService")
@@ -914,6 +1051,175 @@ return {}
         self.assertEqual(graph["stats"]["remote"], dict(total=3, resolved=3, percent=100.0))
         self.assertEqual(graph["stats"]["remoteBreakdown"]["exact"], 1)
         self.assertEqual(graph["stats"]["remoteBreakdown"]["inferred"], 2)
+
+    def test_clone_prefers_matching_starter_path_over_identical_templates(self):
+        self.fixture.nodes.extend([
+            dict(id="sg", name="StarterGui", className="StarterGui", parentId=None),
+            dict(id="players", name="Players", className="Players", parentId=None),
+            dict(id="user", name="TestUserA", className="Player", parentId="players"),
+            dict(id="gui", name="PlayerGui", className="PlayerGui", parentId="user"),
+            dict(id="alpha", name="Alpha", className="Folder", parentId="sg"),
+            dict(id="beta", name="Beta", className="Folder", parentId="sg"),
+            dict(id="mounted", name="Beta", className="Folder", parentId="gui"),
+            dict(id="starter", name="StarterPlayer", className="StarterPlayer", parentId=None),
+            dict(id="scripts", name="StarterPlayerScripts", className="StarterPlayerScripts", parentId="starter"),
+            dict(id="running", name="PlayerScripts", className="PlayerScripts", parentId="user"),
+            dict(id="pack", name="StarterPack", className="StarterPack", parentId=None),
+            dict(id="bag", name="Backpack", className="Backpack", parentId="user"),
+        ])
+        for sid, parent in (("storage", "specials"), ("first", "alpha"), ("expected", "beta"), ("copy", "mounted"),
+                            ("client", "scripts"), ("client_copy", "running"), ("tool", "pack"), ("tool_copy", "bag")):
+            self.fixture.add(sid, "Widget", parent, "return 42\n")
+        self.fixture.add("variant", "Widget", "mounted", "return 43\n")
+        graph = self.fixture.write().graph()
+        mapping = graph["dedup"]["canonicalMap"]
+        self.assertEqual(mapping["copy"], "expected")
+        self.assertEqual(mapping["client_copy"], "client")
+        self.assertEqual(mapping["tool_copy"], "tool")
+        self.assertNotIn("variant", mapping)
+
+    def test_search_prefix_filter_preserves_optional_and_alternative_matches(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("prefix", "Example", "specials", "Alpha7()\nreturn 1\n")
+        self.fixture.add("unicode", "ExampleUnicode", "specials", 'print("ſample7")\n')
+        self.fixture.write().graph()
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for pattern in (r"AlphaX?7", r"AlphaX(?#note)?7", r"AlphaX*7", r"AlphaX{0,2}7", r"Missing|Alpha7",
+                                r"X?Alpha7", r"Alpha[0-9]", r"(?i)alpha7"):
+                    self.assertEqual(idx.search_scripts(pattern, ignore_case=False)["count"], 1, pattern)
+                self.assertEqual(idx.search_scripts(r"ALPHA\d")["count"], 1)
+                self.assertEqual(idx.search_scripts(r"sample\d")["count"], 1)
+                self.assertEqual(idx.search_scripts(r"alpha\d", ignore_case=False)["count"], 0)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
+    def test_symbol_search_groups_shared_definitions_but_keeps_call_sites(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        source = "local M = {}\nfunction M.DoSwing() return 1 end\nreturn M\n"
+        caller = "local M = require(script.Parent.SwingMod)\nM.DoSwing()\nreturn {}\n"
+        for sid, parent in (("copy", "world"), ("template", "specials")):
+            self.fixture.add(sid, "SwingMod", parent, source)
+            self.fixture.add(sid + "_caller", "Caller", parent, caller)
+            self.fixture.add(sid + "_barrel", "Barrel", parent, "return require(script.Parent.LocalImpl)")
+            self.fixture.add(sid + "_impl", "LocalImpl", parent, source.replace("DoSwing", "Local_" + sid))
+        self.fixture.add("variant", "Other", "world", source.replace("return 1", "return 2"))
+        nodes = {n["id"]: n for n in self.fixture.write().graph()["nodes"]}
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                result = _dispatch_tool(idx, "search", {"mode": "symbol", "query": "DoSwing", "limit": 2})
+                for sid in ("copy", "template"):
+                    forwarded = idx.find_symbol("Local_" + sid)["exports"]
+                    self.assertCountEqual([e["module"] for e in forwarded],
+                                          [nodes[sid + suffix]["logicalPath"] for suffix in ("_impl", "_barrel")])
+                self.assertCountEqual([e["module"] for e in result["exports"]],
+                                      [nodes[sid]["logicalPath"] for sid in ("template", "variant")])
+                self.assertCountEqual([e.get("runtimeClones", 0) for e in result["exports"]], [1, 0])
+                self.assertCountEqual([(c["caller"], c["targetModule"]) for c in result["calls"]],
+                                      [(nodes[sid + "_caller"]["logicalPath"], nodes[sid]["logicalPath"])
+                                       for sid in ("copy", "template")])
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
+    def test_legacy_schema_cap_recovers_owner_and_sibling_from_indexed_copies(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_pkg.fast_index import write_query_sqlite
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        src = "return {\n    A = {\n        Damage = 10,\n    },\n    B = {\n        Damage = 20,\n    },\n}\n"
+        self.fixture.add("original", "ItemData", "specials", src)
+        for i in range(30):
+            self.fixture.add(f"copy{i:02}", "ItemData", "world", src)
+        self.fixture.add("other", "ItemData", "world", src.replace("Damage", "Speed"))
+        graph = self.fixture.write().graph()
+        self.assertCountEqual([s["id"] for s in graph["dataSchemas"]], ["original", "other"])
+        # Older indexes could spend all 24 slots on copies before reaching the owner.
+        nodes = {n["id"]: n for n in graph["nodes"]}
+        schema = next(s for s in graph["dataSchemas"] if s["id"] == "original")
+        graph["dataSchemas"] = [dict(schema, id=sid, logicalPath=nodes[sid]["logicalPath"])
+                                for sid in sorted(graph["dedup"]["canonicalMap"])[:24]]
+        folder = self.fixture.root / "_ref"
+        raw = ref.json_bytes(graph)
+        (folder / "graph.json").write_bytes(raw)
+        write_query_sqlite(folder, graph, raw)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for sid in ("original", "copy00", "copy29", "other"):
+                    result = _dispatch_tool(idx, "get_script", {"view": "data", "query": sid})
+                    self.assertEqual(result["logicalPath"], nodes[sid]["logicalPath"])
+                    self.assertEqual(result["unionSchema"], None if sid == "other" else {"Damage": "number"})
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
+    def test_clone_schema_preserves_query_by_copy(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        src = "return {\n" + "".join(
+            f"    {key} = {{\n        Damage = 10,\n    }},\n" for key in ("Sword", "Shield", "Bow")
+        ) + "}\n"
+        self.fixture.add("template", "ItemData", "specials", src)
+        self.fixture.add("copy1", "ItemData", "world", src)
+        self.fixture.add("copy2", "ItemData", "world", src)
+        self.fixture.add("variant", "ItemData", "world", src.replace("10", "11"))
+        graph = self.fixture.write().graph()
+        self.assertCountEqual([s["id"] for s in graph["dataSchemas"]], ["template", "variant"])
+        nodes = {n["id"]: n for n in graph["nodes"]}
+        shared = nodes["template"]["readableFile"]
+        self.assertEqual(nodes["copy1"]["readableFile"], shared)
+        self.assertEqual(nodes["copy2"]["readableFile"], shared)
+        self.assertNotEqual(nodes["variant"]["readableFile"], shared)
+        ref_dir = self.fixture.root / "_ref"
+        self.assertEqual(len(list((ref_dir / "readable").rglob("ItemData*.luau"))), 2)
+        self.assertIn("clones: 2", (ref_dir / shared).read_text(encoding="utf-8").splitlines()[0])
+        index = "".join(path.read_text(encoding="utf-8") for path in (ref_dir / "index").glob("*.md"))
+        self.assertIn("src/copy2/init.luau", index)
+        self.assertIn("Source dùng chung", index)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                from potassium_ref_query_pkg.mcp import _dispatch_tool
+                result = _dispatch_tool(idx, "search", {"mode": "text", "query": "Damage = ", "limit": 4})
+                matches = result["matches"]
+                self.assertEqual([m["script"] for m in matches],
+                                 [nodes["template"]["logicalPath"]] * 3 + [nodes["variant"]["logicalPath"]])
+                self.assertEqual(matches[0]["runtimeClones"], 2)
+                self.assertNotIn("runtimeClones", matches[-1])
+                self.assertEqual(idx.search_scripts(r"Damage = 1[01]")["count"], 6)
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+                copy = idx.read_script_lines("copy2", 2, 3)
+                self.assertEqual(copy["logicalPath"], nodes["copy2"]["logicalPath"])
+                self.assertEqual(copy["content"], idx.read_script_lines("template", 2, 3)["content"])
+                self.assertIn("Damage = 10", copy["content"])
+                schema = idx.inspect_data_table("template")["unionSchema"]
+                self.assertTrue(schema)
+                self.assertEqual(idx.inspect_data_table("copy2")["unionSchema"], schema)
+                self.assertEqual(idx.get_script_dossier("template")["runtimeClones"], 2)
+                self.assertEqual(idx.get_script_dossier("copy1")["runtimeCloneOf"], "template")
+                self.assertNotIn("runtimeClones", idx.get_script_dossier("variant"))
+                if not fast:
+                    idx.nodes["copy1"]["runtimeCloneOf"] = "absent"
+                    idx.nodes["copy2"]["readableFile"] = nodes["variant"]["readableFile"]
+                    self.assertEqual(idx.search_scripts("Damage = ")["count"], 12)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
 
     def test_library_package_filtering_and_runtime_clone_deduplication(self):
         self.fixture.nodes.extend([
@@ -1125,6 +1431,151 @@ return {}
             "ReplicatedStorage/Events/Map/Ping",
         ])
         self.assertEqual(disambig, ["LootObject", "Combat/Ping", "Map/Ping"])
+
+    def test_diff_protocol_order_and_tag_only_changes(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces, format_diff_markdown
+        old, new = self.base / "old", self.base / "new"
+        def write(root, commands, tag):
+            folder = root / "_ref"
+            folder.mkdir(parents=True, exist_ok=True)
+            graph = dict(nodes=[], protocol=[dict(logicalPath="Shared", commands=row) for row in commands],
+                         stateBus=dict(tags=[dict(key=tag)]))
+            (folder / "graph.json").write_bytes(ref.json_bytes(graph))
+        write(old, [["A", "Common"], ["B", "Common"]], "OldTag")
+        write(new, [["B", "Common"], ["A", "Common"]], "NewTag")
+        diff = semantic_diff_workspaces(old, new)
+        self.assertEqual(diff["remotes"]["commandChanges"], [])
+        report = format_diff_markdown(diff)
+        self.assertIn("NewTag", report)
+        self.assertIn("OldTag", report)
+        write(new, [["C"], ["B", "Common"]], "NewTag")
+        changes = semantic_diff_workspaces(old, new)["remotes"]["commandChanges"]
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["addedCommands"], ["C"])
+        self.assertEqual(changes[0]["removedCommands"], ["A"])
+
+    def test_table_diff_missing_duplicate_and_partial_sources(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces, format_diff_markdown
+        for side in ("old", "new"):
+            root = self.base / side / "_ref"
+            (root / "readable").mkdir(parents=True)
+            tables = []
+            for key in ("Missing", "Partial", "Exact", "Duplicate", "Duplicate"):
+                rel = f"readable/{key}.luau"
+                tables.append(dict(logicalPath=key, readableFile=rel))
+                if key == "Missing" and side == "new":
+                    continue
+                body = "return {\n    A = 1,\n}\n"
+                if key in ("Partial", "Exact"):
+                    keys = list(range(401 if key == "Partial" else 400))
+                    if side == "new":
+                        keys.reverse()
+                    body = "return {\n" + "".join(f"    K{i} = {i},\n" for i in keys) + "}\n"
+                (root / rel).write_text(body, encoding="utf-8")
+            graph = dict(headerLines=0, nodes=[], mechanics=dict(dataTables=tables))
+            (root / "graph.json").write_bytes(ref.json_bytes(graph))
+        diff = semantic_diff_workspaces(self.base / "old", self.base / "new")
+        self.assertEqual(diff["dataTableDiffs"], [])
+        coverage = diff["tableCoverage"]
+        self.assertEqual(coverage["unavailable"], ["Missing"])
+        self.assertEqual(coverage["ambiguous"], ["Duplicate"])
+        self.assertEqual(coverage["partial"], ["Partial"])
+        self.assertIn("unavailable", format_diff_markdown(diff))
+
+    def test_table_diff_prioritizes_changed_modules(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        for side, damage in (("old", 1), ("new", 2)):
+            ws = Fixture(self.base / side)
+            for i in range(32):
+                value = damage if i == 31 else 1
+                ws.add(f"t{i}", f"ItemData{i:02d}", "specials",
+                       "return {\n" + "".join(f"    {k} = {{\n        Damage = {value},\n    }},\n"
+                                               for k in ("Sword", "Bow", "Rod")) + "}\n")
+            ws.write().graph()
+        diff = GameRefIndex(ws.root).get_update_diff(str(self.base / "old"))
+        self.assertEqual(diff["summary"]["dataTablesChanged"], 1)
+        self.assertTrue(diff["dataTableDiffs"][0]["module"].endswith("ItemData31"))
+        self.assertEqual(diff["tableCoverage"]["identical"], 31)
+        self.assertEqual(diff["tableCoverage"]["deferred"], 0)
+
+    def test_script_churn_graph_fallback(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        old = self.fixture
+        new = Fixture(self.base / "new")
+        old.add("same", "Shared", "specials", "return 1")
+        new.add("renumbered", "Shared", "specials", "return 2")
+        new.add("extra", "NewModule", "specials", "return 3")
+        old.write().graph()
+        new.write().graph()
+        idx = GameRefIndex(new.root)
+        for ws in (old, new):
+            (ws.root / "_ref/hashes.json").unlink()
+            diff = idx.get_update_diff(str(old.root), as_markdown=True)
+            self.assertEqual(diff["summary"]["scriptsAdded"], 1)
+            self.assertEqual(diff["summary"]["scriptsRemoved"], 0)
+            self.assertFalse(diff["summary"]["scriptHashesCompared"])
+            self.assertTrue(diff["scripts"]["added"][0].endswith("/NewModule"))
+            reverse = GameRefIndex(old.root).get_update_diff(str(new.root))
+            self.assertEqual(reverse["scripts"]["removed"], diff["scripts"]["added"])
+            self.assertEqual(reverse["summary"]["scriptsAdded"], 0)
+            self.assertEqual(diff["scripts"]["comparison"], "paths-only")
+            self.assertIn("modifications unknown", diff["markdown"])
+
+    def test_script_churn_stale_hashes_same_paths(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces
+        old = self.fixture
+        new = Fixture(self.base / "new")
+        for ws, value in ((old, 1), (new, 2)):
+            ws.add("same", "Shared", "specials", f"return {value}")
+            ws.write().graph()
+        self.assertEqual(semantic_diff_workspaces(old.root, new.root)["summary"]["scriptsModified"], 1)
+        (new.root / "_ref/hashes.json").write_bytes((old.root / "_ref/hashes.json").read_bytes())
+        diff = semantic_diff_workspaces(old.root, new.root)
+        self.assertEqual(diff["scripts"]["comparison"], "paths-only")
+        with self.assertRaisesRegex(ref.RefError, "do not match"):
+            old.graph(previous=new.root)
+
+    def test_script_churn_incomplete_hashes(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        old = self.fixture
+        new = Fixture(self.base / "new")
+        old.add("same", "Shared", "specials", "return 1")
+        new.add("same", "Shared", "specials", "return 2")
+        new.add("extra", "NewModule", "specials", "return 3")
+        old.write().graph()
+        new.write().graph()
+        path = old.root / "_ref/hashes.json"
+        original = path.read_bytes()
+        rows = json.loads(original)["scripts"]
+        idx = GameRefIndex(new.root)
+        for bad in (rows[:-1], [rows[0], rows[0]], [rows[0], dict(rows[1], sha256="bad")],
+                    [rows[0], dict(rows[1], pathSegments=["Wrong"])], [None], None, "{"):
+            with self.subTest(bad=type(bad).__name__):
+                path.write_bytes(b"{" if bad == "{" else ref.json_bytes({"scripts": bad}))
+                diff = idx.get_update_diff(str(old.root), as_markdown=True)
+                self.assertEqual(diff["summary"]["scriptsAdded"], 1)
+                self.assertEqual(diff["summary"]["scriptsRemoved"], 0)
+                self.assertEqual(diff["scripts"]["comparison"], "paths-only")
+                self.assertIn("modifications unknown", diff["markdown"])
+        path.write_bytes(original)
+        self.assertEqual(idx.get_update_diff(str(old.root))["summary"]["scriptsModified"], 1)
+
+    def test_script_churn_duplicate_order_and_counts(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces
+        old = self.fixture
+        new = Fixture(self.base / "new")
+        for ws, values in ((old, (1, 2, 3)), (new, (4, 3))):
+            for i, value in enumerate(values):
+                ws.add(f"m{i}", "Shared", "specials", f"return {value}")
+            ws.write().graph()
+        diff = semantic_diff_workspaces(old.root, new.root)
+        self.assertEqual(diff["summary"]["scriptsRemoved"], 1)
+        self.assertEqual(diff["summary"]["scriptsModified"], 1)
+        path = old.root / "_ref/hashes.json"
+        hashes = json.loads(path.read_bytes())
+        hashes["scripts"].reverse()
+        path.write_bytes(ref.json_bytes(hashes))
+        self.assertEqual(diff, semantic_diff_workspaces(old.root, new.root))
 
     def test_wave7_ui_map_and_semantic_update_diff(self):
         # Build v1 workspace with StarterGui/ShopGui + ItemDatabase (Katana Damage=55)
@@ -1540,7 +1991,7 @@ return {}
         self.assertIn("[LIVE]", surf_md)
         self.assertIn("WalkSpeed", surf_md)
         self.assertIn("FieldOfView", surf_md)
-        self.assertIn("KeyCode.F", surf_md)
+        self.assertIn("[KEYBINDS.md](KEYBINDS.md)", surf_md)
         # 3. PROTOCOL.md shows [LIVE-VERIFIED] spy payload types & sample
         proto_md = (ref_dir / "PROTOCOL.md").read_text(encoding="utf-8")
         self.assertIn("LIVE-VERIFIED", proto_md)
@@ -2077,6 +2528,138 @@ return {}
         self.assertLessEqual(len(gb_md.encode("utf-8")), ref.PAGE_BYTES)
 
 
+    def test_health_separates_disassembly_and_source_literals(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_pkg.semantics import detect_provenance
+        for marker in ("Tovek", "Pass 4 Disassembler", "DECOMPILE FAILED", "Source unavailable in export",
+                       "Decompiled with Potassium", "-- Decompiled with Medal"):
+            self.assertEqual(detect_provenance(f'return "{marker}"', False), "clean-or-studio", marker)
+        self.assertEqual(detect_provenance("--!strict\n-- Decompiled with Tovek.\nreturn 1", False), "tovek")
+        self.assertEqual(detect_provenance("--[[\nDecompiled with Medal\n]]\nreturn 2", False), "medal")
+        self.assertEqual(detect_provenance("return [[\n-- DECOMPILE FAILED\n]]", False), "clean-or-studio")
+        self.fixture.add("missing", "Missing", "root", "return 7", status="failed")
+        self.fixture.add("asm", "Disassembly", "root", "-- [Potassium Bytecode Intelligence Fallback — Pass 4 Disassembler]\n")
+        graph = self.fixture.write().graph()
+        health = graph["decompileHealth"]
+        self.assertEqual(health["sourceCoverage"], 66.7)
+        self.assertEqual(health["decompiledReadability"], 67.5)
+        self.assertEqual(health["averageReadability"], 45.0)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for result in (health, idx.get_decompile_health(), idx.get_game_brain()["decompileHealth"]):
+                    self.assertEqual(result["nonFallbackSourceCount"], 1)
+                    self.assertEqual(result["nonFallbackCoverage"], 33.3)
+                    self.assertEqual(result["nonFallbackReadability"], 100.0)
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+        self.assertIn("1/3", (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8"))
+
+    def test_brain_missing_sqlite_sections_fall_back_to_graph(self):
+        import sqlite3
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.write().graph()
+        expected = GameRefIndex(self.fixture.root, fast=False).get_game_brain()
+        db = sqlite3.connect(self.fixture.root / "_ref/query.sqlite")
+        try:
+            db.execute("DELETE FROM meta WHERE k IN ('protocol', 'hubs', 'flows', 'mechanics', 'stats')")
+            db.commit()
+        finally:
+            db.close()
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            self.assertFalse(idx._full_loaded)
+            self.assertEqual(idx.get_game_brain(), expected)
+            self.assertTrue(idx._full_loaded)
+        finally:
+            if idx._db is not None:
+                idx._db.close()
+
+    def test_health_search_beyond_preview(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        for i in range(62):
+            self.fixture.add(f"m{i}", f"Missing{i:02}", "root", "return 1", status="failed")
+        noisy = "".join(f"local v{i} = {i}\n" for i in range(35))
+        for i in range(42):
+            self.fixture.add(f"c{i}", f"Critical{i:02}", "specials", noisy)
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        self.fixture.add("copy", "Critical41", "world", noisy)
+        graph = self.fixture.write().graph()
+        self.assertEqual(graph["dedup"]["canonicalMap"]["copy"], "c41")
+        health = graph["decompileHealth"]
+        self.assertEqual(len(health["missingOrFallback"]), 60)
+        self.assertEqual(len(health["lowReadabilityCritical"]), 40)
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                for query, bucket, expected in (("missing61", "missingOrFallback", "m61"),
+                                                ("CRITICAL41", "lowReadabilityCritical", "c41")):
+                    result = _dispatch_tool(idx, "lookup", {"section": "health", "query": query, "limit": 1})
+                    self.assertEqual([x["id"] for x in result[bucket]], [expected])
+                full = idx.get_decompile_health(limit=80)
+                self.assertEqual(len(full["missingOrFallback"]), 62)
+                self.assertEqual(len(full["lowReadabilityCritical"]), 42)
+                self.assertEqual(full["missingOrFallback"][:60], health["missingOrFallback"])
+                self.assertEqual(full["lowReadabilityCritical"][:40], health["lowReadabilityCritical"])
+                # Legacy reports capped the list at 40 without storing the full count.
+                legacy = idx._meta("decompileHealth")
+                legacy.pop("lowReadabilityCriticalCount")
+                summary = idx._health_summary() if fast else idx.get_game_brain()["decompileHealth"]
+                self.assertEqual(summary["lowReadabilityCritical"], 42)
+                scope = idx.get_decompile_health("Critical41", limit=1)["filterScope"]
+                self.assertEqual(scope["lowReadabilityCriticalTotal"], 42)
+                incomplete = {**legacy, "perScript": dict(legacy["perScript"])}
+                incomplete["perScript"].pop("c41")
+                self.assertIsNone(idx._critical_total(incomplete))
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
+    def test_health_cache_distinguishes_failed_exports(self):
+        for reverse in (False, True):
+            ws = Fixture(self.base / str(reverse))
+            for i in range(2):
+                failed = bool(i) == reverse
+                ws.add(f"s{i}", f"Sample{i}", "specials", "return 42", status="failed" if failed else "ok")
+            health = ws.write().graph()["decompileHealth"]
+            self.assertEqual(health["missingSourceCount"], 1)
+            self.assertEqual(health["perScript"][f"s{int(reverse)}"]["provenance"], "missing-source")
+
+    def test_health_query_includes_coverage_and_legacy_scores(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("server", "ServerOnly", "root", "-- Source unavailable in export.\n", "Script", status="failed")
+        graph = self.fixture.write().graph()
+        health = graph["decompileHealth"]
+        keys = ("averageReadability", "sourceCoverage", "decompiledReadability", "missingSourceCount")
+        expected = {k: health[k] for k in keys}
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                detail = idx.get_decompile_health()
+                self.assertEqual(detail["filterScope"]["missingOrFallbackIndexed"], 1)
+                for result in (idx.get_game_brain()["decompileHealth"], detail):
+                    self.assertEqual({k: result.get(k) for k in keys}, expected)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+        self.assertEqual(health["lowReadabilityCriticalCount"], 0)
+        del health["lowReadabilityCriticalCount"]
+        for key in keys[1:]:
+            del health[key]
+        path = self.fixture.root / "_ref/graph.json"
+        path.write_bytes(ref.json_bytes(graph))
+        result = GameRefIndex(self.fixture.root).get_decompile_health()
+        self.assertEqual({k: result.get(k) for k in keys}, expected)
+        health["perScript"].clear()
+        path.write_bytes(ref.json_bytes(graph))
+        self.assertIsNone(GameRefIndex(self.fixture.root).get_decompile_health()["decompiledReadability"])
+
     def test_readability_split_excludes_missing_source(self):
         self.fixture.add("rd_a", "ReadA", "specials", 'local M = {}\nfunction M.Run() return 1 end\nreturn M\n')
         self.fixture.add("rd_b", "ReadB", "specials", 'local M = {}\nfunction M.Go() return 2 end\nreturn M\n')
@@ -2248,6 +2831,304 @@ return Sched
         md = (self.fixture.root / "_ref/PACKETS.md").read_text(encoding="utf-8")
         self.assertIn("No binary packet codec evidence", md)
 
+
+    def test_keybind_shapes_spans_clones_pages_and_determinism(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.keybinds import build_keybinds, render_keybinds_markdown
+        from potassium_ref_pkg.render import bounded_preview
+        source = '\n'.join([
+            'local function dash() DashRemote:FireServer() end',
+            'cas:BindAction("Dash", dash, false, Enum.KeyCode.Q)',
+            'cas:BindActionAtPriority("Jump", dash, false, 100, Enum.KeyCode.Space)',
+            'cas:BindAction("RbxHidden", dash, false, Enum.KeyCode.X)',
+            'cas:BindAction("FreecamToggle", dash, false, Enum.KeyCode.X)',
+            'cas:BindAction("Mobile", dash, false, Enum.UserInputType.Touch)',
+            'cas:BindAction("Pad", dash, false, Enum.KeyCode.ButtonA)',
+            'uis.InputBegan:Connect(function(input)',
+            '  if input.KeyCode == Enum.KeyCode.E then',
+            '    UseRemote:FireServer()',
+            '    obj:SetAttribute("Active", true)',
+            '  end',
+            'end)',
+            'uis.InputEnded:Connect(function(input) if input.KeyCode == Enum.KeyCode.E then Stop:FireServer() end end)',
+            'x.RegisterKeybind(nil, "Attack", {"M1"}, false, {"Began"}, dash)',
+            '_G.Settings.Keybinds.Interact = Enum.KeyCode.F',
+            'prompt.KeyboardKeyCode = _G.Settings.Keybinds.Interact',
+            'other.KeyboardKeyCode = _G.Settings.Keybinds[v.Action]',
+            'local loose = Enum.KeyCode.Z',
+            'x.GetKeybindDisplayName("Label", {"Z"}, dash)',
+            '-- cas:BindAction("Comment", dash, false, Enum.KeyCode.X)',
+        ])
+        def node(ident, path, text=source):
+            return NS(id=ident, logical=path, missing=False, text=text)
+        canonical = node('a', 'StarterGui/Hud/Combat')
+        export = NS(scripts=[canonical, node('b', 'Players/TestAccount/PlayerGui/Hud/Combat')])
+        table = build_keybinds(export)
+        self.assertEqual(table, build_keybinds(NS(scripts=list(reversed(export.scripts)))))
+        self.assertEqual(table['deviceOnlyCount'], 2)
+        self.assertEqual({r['src'] for r in table['rows']}, {'cas', 'wrap', 'uis', 'setting', 'prompt'})
+        actions = {r['action']: r for r in table['rows']}
+        self.assertEqual(actions['Dash']['keys'], ['Q'])
+        self.assertEqual(actions['Jump']['keys'], ['Space'])
+        self.assertEqual(actions['Attack']['keys'], ['M1'])
+        self.assertEqual(actions['Attack']['state'], 'Began')
+        self.assertEqual(actions['prompt']['keys'], ['F'])
+        self.assertIn('_G.Settings.Keybinds[v.Action]', actions['other']['keys'])
+        self.assertIn('UseRemote:FireServer', actions['InputBegan']['effects'])
+        self.assertIn('attr:Active', actions['InputBegan']['effects'])
+        self.assertNotIn('DashRemote:FireServer', actions['InputBegan']['effects'])
+        self.assertNotIn('RbxHidden', actions)
+        self.assertNotIn('FreecamToggle', actions)
+        self.assertNotIn('Label', actions)
+        self.assertNotIn('Comment', actions)
+        self.assertNotIn('Z', [k for r in table['rows'] for k in r['keys']])
+        main, pages = render_keybinds_markdown(table, bounded_preview)
+        self.assertNotIn('TestAccount', main)
+        self.assertTrue(all(r['path'] == 'StarterGui/Hud/Combat' for r in table['rows']))
+        many = {'rows': [dict(actions['Dash'], action=f'Action{i}') for i in range(600)], 'deviceOnlyCount': 0}
+        output = render_keybinds_markdown(many, bounded_preview)
+        self.assertEqual(output, render_keybinds_markdown(many, bounded_preview))
+        self.assertTrue(output[1])
+        self.assertIn('keybinds/page-1.md', output[0])
+        self.assertEqual(sum(t.count('| cas |') for t in [output[0], *output[1].values()]), 600)
+        self.assertTrue(all(len(t.encode('utf-8')) <= ref.PAGE_BYTES for t in [output[0], *output[1].values()]))
+        empty = build_keybinds(NS(scripts=[]))
+        self.assertEqual(empty, {'rows': [], 'deviceOnlyCount': 0})
+        self.assertIn('No keybinds found', render_keybinds_markdown(empty, bounded_preview)[0])
+
+    def test_keybinds_if_expression_and_unclosed_call(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.keybinds import build_keybinds
+        src = '\n'.join([
+            'local v = if ok then 1 else 2',
+            'cas:BindAction("Dash", function() D:FireServer() end, false, Enum.KeyCode.Q)',
+            'cas:BindAction("Broken", f, false, Enum.KeyCode.R',
+        ])
+        node = NS(id='a', logical='StarterGui/Hud/Combat', missing=False, text=src)
+        rows = {r['action']: r for r in build_keybinds(NS(scripts=[node]))['rows']}
+        self.assertIn('D:FireServer', rows['Dash']['effects'])
+
+    def test_keybinds_page_and_fast_mcp_lookup(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        self.fixture.add('kb', 'Controls', 'specials',
+            'cas:BindAction("Dash", function() Remote:FireServer() end, false, Enum.KeyCode.Q)\n', 'LocalScript')
+        self.fixture.write()
+        graph = self.fixture.graph()
+        self.assertEqual(graph['keybinds']['rows'][0]['keys'], ['Q'])
+        page = (self.fixture.root / '_ref/KEYBINDS.md').read_text(encoding='utf-8')
+        self.assertIn('| Action | Key(s) | State | Handler file:line | Remote/attr | Src |', page)
+        surface = (self.fixture.root / '_ref/INTERACTION-SURFACE.md').read_text(encoding='utf-8')
+        self.assertIn('[KEYBINDS.md](KEYBINDS.md)', surface)
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            out = mcp_mod._dispatch_tool(idx, 'lookup', {'section': 'keybinds', 'query': 'Dash'})
+            self.assertEqual(out['returned'], 1)
+            self.assertFalse(idx._full_loaded)
+        finally:
+            idx._db.close()
+
+    def _prompt_export(self, live=(), sources=()):
+        from types import SimpleNamespace as NS
+        scripts = [NS(id=f's{i}', logical=path, missing=False, text=text, cls=cls) for i, (path, text, cls) in enumerate(sources)]
+        return NS(scripts=scripts, manifest={'gameContext': {'proximityPrompts': list(live)}}, nodes={})
+
+    def test_prompts_kinds_clones_scrub_pages_and_determinism(self):
+        from potassium_ref_pkg import privacy
+        from potassium_ref_pkg.prompts import build_prompts, render_prompts_markdown
+        from potassium_ref_pkg.render import bounded_preview
+        def live(path, hold, action='', obj=''):
+            return {'path': path, 'actionText': action, 'objectText': obj, 'holdDuration': hold, 'maxDistance': 8}
+        client = '\n'.join([
+            'local PPS = game:GetService("ProximityPromptService")',
+            'PPS.PromptButtonHoldBegan:Connect(function(prompt)',
+            '  TweenService:Create(bar, info, {Size = UDim2.new(1, 0, 1, 0)}):Play()',
+            'end)',
+            'local p = Instance.new("ProximityPrompt")',
+            'p.HoldDuration = 0',
+            'p.ActionText = "Open"',
+            'p.KeyboardKeyCode = Enum.KeyCode.F',
+            'p.Triggered:Connect(function() Door:FireServer() end)',
+            '-- p.Triggered:Connect(function() Ghost:FireServer() end)',
+        ])
+        lookup = '\n'.join([
+            'local pr = workspace:FindFirstChild("Mine")',
+            'pr = pr:FindFirstChildOfClass("ProximityPrompt")',
+            'pr.Triggered:Connect(function() MineRemote:FireServer() end)',
+        ])
+        server = '\n'.join([
+            'local pr = workspace.Forge:FindFirstChild("Forge")',
+            'local x = pr.ProximityPrompt',
+            'x.Triggered:Connect(function(plr) giveItem(plr) end)',
+        ])
+        names = privacy.PlayerNames()
+        names.add('TestUserA', local=True)
+        privacy.set_active(names)
+        try:
+            export = self._prompt_export(
+                live=[live('Workspace.Doors.Door1.Open', 0, 'Open', 'Door'),
+                      live('Workspace.Doors.Door2.Open', 0, 'Open', 'Door'),
+                      live('Players.TestUserA.Backpack.Tool.Use', 0, 'Use', 'Owned by TestUserA ' + 'x' * 80),
+                      live('Workspace.Mine', 3, 'Mine', 'Ore'), live('Workspace.Forge', 2, 'Forge'), live('Workspace.Lone', 4)],
+                sources=[('StarterGui/Hud/Prompts', client, 'LocalScript'),
+                         ('StarterPlayer/StarterPlayerScripts/Mine', lookup, 'LocalScript'),
+                         ('ServerScriptService/Forge', server, 'Script')])
+            table = build_prompts(export)
+            rev = export.__class__(scripts=list(reversed(export.scripts)), manifest={'gameContext': {
+                'proximityPrompts': list(reversed(export.manifest['gameContext']['proximityPrompts']))}}, nodes={})
+            self.assertEqual(table, build_prompts(rev))
+            rows = {r['prompt']: r for r in table['rows']}
+            door = rows['Workspace/Doors/Door1/Open']
+            self.assertEqual((door['count'], door['kind']), (2, 'Instant'))  # clones collapsed
+            self.assertEqual(rows['Workspace/Mine']['kind'], 'ServerChannelled')
+            self.assertIn('MineRemote:FireServer', rows['Workspace/Mine']['effects'])
+            self.assertEqual(rows['Workspace/Forge']['kind'], 'ServerChannelled')
+            self.assertEqual(rows['Workspace/Lone']['kind'], '?')
+            tween = [r for r in table['rows'] if r['kind'] == 'ClientHoldTween']
+            self.assertEqual(len(tween), 1)
+            self.assertTrue(tween[0]['prompt'].startswith('PPS @ StarterGui/Hud/Prompts'))
+            own = [r for r in table['rows'] if r['prompt'].startswith('p @')][0]
+            self.assertEqual((own['kind'], own['keys'], own['hold']), ('Instant', ['F'], 0.0))
+            self.assertIn('Door:FireServer', own['effects'])
+            self.assertFalse(any('Ghost' in e for r in table['rows'] for e in r['effects']))
+            main, pages = render_prompts_markdown(table, bounded_preview)
+            text = main + ''.join(pages.values())
+            self.assertNotIn('TestUserA', text)
+            self.assertNotIn('Players/TestUserA', text)
+            used = [r for r in table['rows'] if r['prompt'].startswith('StarterPack')][0]
+            self.assertIn('<LocalPlayer>', used['object'])
+            self.assertLessEqual(len(used['object']), 40)
+            self.assertIn('| Prompt | Action/Object text | Key | Hold s | Handler file:line | Effect (remote/attr) | Kind |', main)
+            self.assertIn('ClientHoldTween = ', main)
+            self.assertEqual(table, build_prompts(export))
+            self.assertEqual(main, render_prompts_markdown(table, bounded_preview)[0])
+            many = {'rows': [dict(own, prompt=f'Workspace/P{i:04d}') for i in range(500)], 'kindCounts': {'Instant': 500}, 'instanceCount': 500}
+            out = render_prompts_markdown(many, bounded_preview)
+            self.assertTrue(out[1])
+            self.assertIn('prompts/page-1.md', out[0])
+            self.assertEqual(sum(t.count('| Instant |') for t in [out[0], *out[1].values()]), 500)
+            self.assertTrue(all(len(t.encode('utf-8')) <= ref.PAGE_BYTES for t in [out[0], *out[1].values()]))
+            empty = build_prompts(self._prompt_export())
+            self.assertEqual(empty['rows'], [])
+            self.assertIn('No ProximityPrompt evidence', render_prompts_markdown(empty, bounded_preview)[0])
+        finally:
+            privacy.set_active(privacy.PlayerNames())
+
+    def test_prompts_join_requires_prompt_use_and_few_scripts(self):
+        from potassium_ref_pkg.prompts import build_prompts
+        def live(path, hold=0):
+            return {'path': path, 'actionText': 'Go', 'objectText': '', 'holdDuration': hold}
+        text = '\n'.join([
+            'local d = folder:FindFirstChild("Door")',
+            'd.Parent = nil',
+            'local d2 = folder:FindFirstChild("Door2")',
+            'd2.Triggered:Connect(function() D2:FireServer() end)',
+            'local p = Instance.new("ProximityPrompt")',
+            'p.Triggered:Connect(function() Other:FireServer() end)',
+        ])
+        table = build_prompts(self._prompt_export(
+            live=[live('Workspace.Door'), live('Workspace.Door2')], sources=[('StarterGui/Hud', text, 'LocalScript')]))
+        rows = {r['prompt']: r for r in table['rows']}
+        self.assertEqual((rows['Workspace/Door']['handler'], rows['Workspace/Door']['effects']), ('', []))
+        self.assertTrue(rows['Workspace/Door2']['handler'])
+        self.assertEqual(rows['Workspace/Door2']['effects'], ['D2:FireServer'])
+        clones = [('StarterGui/Hud', '-- ProximityPrompt\nlocal d = f:FindFirstChild("Gate")\nd.Triggered:Connect(function() G:FireServer() end)', 'LocalScript')] * 4
+        rows = {r['prompt']: r for r in build_prompts(self._prompt_export(live=[live('Workspace.Gate')], sources=clones))['rows']}
+        self.assertEqual((rows['Workspace/Gate']['handler'], rows['Workspace/Gate']['effects']), ('', []))
+        rows = {r['prompt']: r for r in build_prompts(self._prompt_export(live=[live('Workspace.Gate')], sources=clones[:3]))['rows']}
+        self.assertTrue(rows['Workspace/Gate']['handler'])
+
+    def test_prompts_kind_needs_triggered_handler(self):
+        from potassium_ref_pkg.prompts import build_prompts
+        def kind(src, cls='LocalScript'):
+            export = self._prompt_export(live=[{'path': 'Workspace.Gate', 'holdDuration': 2}], sources=[('StarterGui/Hud', src, cls)])
+            return {r['src']: r['kind'] for r in build_prompts(export)['rows']}['instance']
+        ended = 'local PP = "ProximityPrompt"\nlocal g = f:FindFirstChild("Gate")\ng.PromptButtonHoldEnded:Connect(function() g:SetAttribute("X", true) end)'
+        self.assertEqual(kind(ended), '?')
+        self.assertEqual(kind(ended, 'Script'), '?')
+        self.assertEqual(kind(ended.replace('PromptButtonHoldEnded', 'Triggered')), 'ServerChannelled')
+        self.assertEqual(kind(ended.replace('g:SetAttribute("X", true)', 'TweenService:Create(b, i, {}):Play()')), 'ClientHoldTween')
+
+    def test_prompts_sort_total_order_for_missing_hold(self):
+        from potassium_ref_pkg.prompts import build_prompts
+        same = {'path': 'Workspace.Same', 'actionText': 'A', 'objectText': 'B'}
+        table = build_prompts(self._prompt_export(live=[dict(same), dict(same, holdDuration=0)]))
+        self.assertEqual(sorted(r['hold'] for r in table['rows'] if r['hold'] is not None), [0.0])
+        self.assertEqual(len(table['rows']), 2)
+
+    def test_prompts_handler_effects_computed_once_and_shared(self):
+        from potassium_ref_pkg.prompts import build_prompts, _scan_scripts
+        n = 300
+        lines = ['function cb()'] + [f'  o:SetAttribute("a{i}", true)' for i in range(n)] + ['end']
+        for i in range(n):
+            lines += [f'local p{i} = Instance.new("ProximityPrompt")', f'p{i}.Triggered:Connect(cb)']
+        export = self._prompt_export(sources=[('StarterGui/Hud', '\n'.join(lines), 'LocalScript')])
+        rows, _ = _scan_scripts(export, None, {})
+        self.assertEqual(len(rows), n)
+        self.assertEqual(len({id(s) for r in rows for s in r['effects']}), 1)
+        table = build_prompts(export)
+        self.assertEqual(len(table['rows']), n)
+        self.assertTrue(all(0 < len(r['effects']) <= 13 for r in table['rows']))
+
+    def test_prompts_row_cells_are_capped_so_pages_cut_on_row_boundaries(self):
+        from potassium_ref_pkg.prompts import render_prompts_markdown, _cell
+        from potassium_ref_pkg.render import bounded_preview
+        fat = {'prompt': 'P' * 5000, 'count': 3, 'action': 'a' * 5000, 'object': 'o' * 5000, 'keys': ['K' * 500],
+               'hold': 2.0, 'handler': 'h' * 5000, 'effects': ['e' * 900] * 10, 'kind': 'ServerChannelled', 'src': 'script'}
+        self.assertLessEqual(len(_cell(fat).encode('utf-8')), 700)
+        table = {'rows': [dict(fat, prompt=f'{i:04d}' + 'P' * 500) for i in range(60)], 'kindCounts': {'ServerChannelled': 60}, 'instanceCount': 60}
+        main, pages = render_prompts_markdown(table, bounded_preview)
+        texts = [main, *pages.values()]
+        self.assertEqual(sum(t.count('| ServerChannelled |') for t in texts), 60)
+        self.assertTrue(all(len(t.encode('utf-8')) <= ref.PAGE_BYTES for t in texts))
+
+    def test_prompts_page_and_fast_mcp_lookup(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        self.fixture.add('pp', 'Prompts', 'specials',
+            'local p = Instance.new("ProximityPrompt")\np.HoldDuration = 2\np.Triggered:Connect(function() Remote:FireServer() end)\n', 'LocalScript')
+        self.fixture.write()
+        graph = self.fixture.graph()
+        self.assertEqual([r['kind'] for r in graph['prompts']['rows']], ['ServerChannelled'])
+        page = (self.fixture.root / '_ref/PROMPTS.md').read_text(encoding='utf-8')
+        self.assertIn('| Prompt | Action/Object text |', page)
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            out = mcp_mod._dispatch_tool(idx, 'lookup', {'section': 'prompts', 'query': 'Remote'})
+            self.assertEqual(out['returned'], 1)
+            self.assertFalse(idx._full_loaded)
+        finally:
+            idx._db.close()
+
+    def test_animation_hooks_page_rows_clones_and_mcp(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        src = (
+            'local anim = Instance.new("Animation")\n'
+            'anim.AnimationId = "rbxassetid://123"\n'
+            'local track = animator:LoadAnimation(anim)\n'
+            'track:GetMarkerReachedSignal("Hit"):Connect(function() Remote:FireServer() end)\n'
+            'track.KeyframeReached:Connect(function(name) playSound(name) end)\n'
+            '-- track:GetMarkerReachedSignal("Dead"):Connect(function() end)\n')
+        self.fixture.add("anim_a", "Combat", "specials", src, "LocalScript")
+        self.fixture.add("anim_b", "Clone", "specials", 'loose:GetMarkerReachedSignal("Z"):Connect(onZ)\n', "LocalScript")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        rows = [(h["marker"], h["animation"], h["calls"]) for h in graph["animationHooks"] if h["path"].endswith("Combat")]
+        self.assertEqual(sorted(rows), [("Hit", "rbxassetid://123", "Remote:FireServer"), ("KeyframeReached", "rbxassetid://123", "playSound")])
+        self.assertIn(("Z", "?", "onZ"), [(h["marker"], h["animation"], h["calls"]) for h in graph["animationHooks"]])
+        page = (self.fixture.root / "_ref/ANIMATION-HOOKS.md").read_text(encoding="utf-8")
+        self.assertIn("| Script | Line | Marker | Animation | Calls |", page)
+        self.assertNotIn("Dead", page)
+        self.assertLessEqual(len(page.encode("utf-8")), ref.PAGE_BYTES)
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        out = mcp_mod._dispatch_tool(idx, "lookup", {"section": "animation", "query": "hit"})
+        try:
+            self.assertEqual(out["returned"], 1)
+            self.assertFalse(idx._full_loaded)
+        finally:
+            idx._db.close()
 
     def test_domain_classification_and_anti_cheat_map(self):
         self.fixture.add("ac_client", "Guard", "specials",
@@ -3083,6 +3964,138 @@ return Sched
             if idx._db:
                 idx._db.close()
 
+    def _replace_same_size_graph(self):
+        path = self.fixture.root / "_ref/graph.json"
+        stamp = path.stat().st_mtime_ns
+        original = path.read_bytes()
+        changed = original.replace(b"AlphaWidget", b"BravoWidget")
+        self.assertNotEqual(original, changed)
+        self.assertEqual(len(original), len(changed))
+        tmp = path.with_suffix(".next")
+        tmp.write_bytes(changed)
+        os.utime(tmp, ns=(stamp, stamp))
+        os.replace(tmp, path)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+
+    def test_index_freshness_replacement_while_opening(self):
+        from potassium_ref_query_pkg import mcp
+        from potassium_ref_query_pkg.index import GameRefIndex
+        import sqlite3
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        for startup in (True, False):
+            with self.subTest(startup=startup):
+                graph = self.fixture.root / "_ref/graph.json"
+                graph.write_bytes(graph.read_bytes().replace(b"BravoWidget", b"AlphaWidget"))
+                holder = None if startup else mcp._IndexHolder(self.fixture.root)
+                if holder:
+                    stamp = graph.stat().st_mtime_ns + 2_000_000_000
+                    os.utime(graph, ns=(stamp, stamp))
+                opened = []
+                def replace_during_open(*args, **kwargs):
+                    index = GameRefIndex(*args, **kwargs)
+                    opened.append(index)
+                    if len(opened) == 1:
+                        self._replace_same_size_graph()
+                    return index
+                try:
+                    with mock.patch.object(mcp, "GameRefIndex", side_effect=replace_during_open):
+                        if startup:
+                            holder = mcp._IndexHolder(self.fixture.root)
+                        self.assertIn("BravoWidget", holder.get()._node_lookup("widget")["logicalPath"])
+                    self.assertEqual(len(opened), 2)
+                    self.assertEqual(holder.reloads, 0 if startup else 1)
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        opened[0]._db.execute("SELECT 1")
+                finally:
+                    if holder:
+                        holder.close()
+
+    def test_index_freshness_continuous_replacements_keep_last_good_index(self):
+        from potassium_ref_query_pkg import mcp
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        holder = mcp._IndexHolder(self.fixture.root)
+        graph = self.fixture.root / "_ref/graph.json"
+        def touch():
+            stamp = graph.stat().st_mtime_ns + 2_000_000_000
+            os.utime(graph, ns=(stamp, stamp))
+        def racing_open(*args, **kwargs):
+            index = GameRefIndex(*args, **kwargs)
+            touch()
+            return index
+        try:
+            original = holder.index
+            touch()
+            with mock.patch.object(mcp, "GameRefIndex", side_effect=racing_open) as opening:
+                self.assertIs(holder.get(), original)
+                self.assertEqual(opening.call_count, 2)
+                self.assertEqual(holder.reloads, 0)
+            self.assertIsNot(holder.get(), original)
+            self.assertEqual(holder.reloads, 1)
+        finally:
+            holder.close()
+
+    def test_index_freshness_generation_removed_or_reverted_during_open(self):
+        from potassium_ref_query_pkg import mcp
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        live = self.base / "live"
+        live.mkdir()
+        second = live / "gen-000002"
+        shutil.copytree(self.fixture.root, second)
+        def publish(n):
+            (live / "live-status.json").write_text(json.dumps({
+                "workspace": f"gen-{n:06d}", "generation": n}), encoding="utf-8")
+        publish(1)
+        def switch_before_open(path, **kwargs):
+            publish(2)
+            return GameRefIndex(path, **kwargs)
+        with mock.patch.object(mcp, "GameRefIndex", side_effect=switch_before_open) as opening:
+            holder = mcp._IndexHolder(live)
+            self.assertEqual(opening.call_count, 2)
+        try:
+            original = holder.index
+            self.assertEqual(holder._active, second)
+            shutil.copytree(self.fixture.root, live / "gen-000001")
+            publish(1)
+            with mock.patch.object(mcp, "GameRefIndex", side_effect=switch_before_open):
+                self.assertIs(holder.get(), original)
+            self.assertEqual(holder.reloads, 0)
+            self.assertFalse(holder.changed)
+        finally:
+            holder.close()
+
+    def test_index_freshness_stale_same_size_sqlite(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        self._replace_same_size_graph()
+        index = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            self.assertIn("BravoWidget", index._node_lookup("widget")["logicalPath"])
+            self.assertTrue(index._full_loaded)
+        finally:
+            if index._db is not None:
+                index._db.close()
+
+    def test_index_freshness_atomic_replacement_with_preserved_timestamp(self):
+        from potassium_ref_query_pkg.mcp import _IndexHolder
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        holder = _IndexHolder(self.fixture.root)
+        try:
+            self.assertFalse(holder.get()._full_loaded)
+            self.assertTrue(holder._prewarm_once())
+            self._replace_same_size_graph()
+            self.assertIn("BravoWidget", holder.get()._node_lookup("widget")["logicalPath"])
+            holder.get()
+            self.assertEqual(holder.reloads, 1)
+        finally:
+            holder.close()
+
     def test_search_scripts_sqlite_path_matches_full_graph(self):
         if str(ROOT / "scripts") not in sys.path:
             sys.path.insert(0, str(ROOT / "scripts"))
@@ -3113,6 +4126,69 @@ return Sched
         finally:
             if fast._db:
                 fast._db.close()
+
+    def test_analyzer_keeps_unicode_separators_inside_luau_strings(self):
+        from types import SimpleNamespace
+        from potassium_ref_pkg import actions, data_schemas, semantics
+        source = ('local label = "a\u2028b\u2029c\x85d"\nbutton.Activated:Connect(function()\n'
+                  '    part:SetAttribute("Label", label)\nend)\n')
+        result = semantics.extract_script_semantics(SimpleNamespace(text=source, missing=False))
+        self.assertEqual(result["health"]["lineCount"], 4)
+        self.assertEqual(result["attrOps"][0]["line"], 3)
+        self.assertEqual(actions._bindings(source)[0]["span"], (2, 4))
+        table = 'return {\n    First = {\n        Value = "x\u2028        Fake = 42,\u2028y",\n    },\n}\n'
+        parsed = data_schemas.extract_table_schema(table)
+        self.assertEqual(parsed["unionSchema"], {"Value": "string"})
+        self.assertNotIn("Fake", parsed["samples"][0]["fields"])
+
+    def test_source_line_numbers_ignore_unicode_separators_inside_strings(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.nodes.append(dict(id="world", name="Workspace", className="Workspace", parentId=None))
+        source = 'local label = "a\u2028b\u2029c\x85d"\nreturn {\n    Label = label,\n}\n'
+        self.fixture.add("original", "Labels", "specials", source)
+        self.fixture.add("duplicate", "Labels", "world", source)
+        self.fixture.write().graph()
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                hits = idx.search_scripts("Label = label")["matches"]
+                self.assertTrue(hits)
+                self.assertEqual({hit["line"] for hit in hits}, {3})
+                for sid in ("original", "duplicate"):
+                    self.assertEqual(idx.inspect_data_table(sid)["entries"][0]["line"], 3)
+                    self.assertIn("Label = label", idx._read_lines_light(sid, 3, 3)["text"])
+                    result = idx.read_script_lines(sid, 1, 3)
+                    self.assertEqual(result["totalLines"], 4)
+                    self.assertIn(source.partition("\n")[0], result["content"])
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
+
+    def test_search_line_boundaries(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import _dispatch_tool
+        self.fixture.add("edge", "Edge", "specials", "local a = 1\nprint(a)\nreturn a\n")
+        self.fixture.write().graph()
+        for fast in (True, False):
+            idx = GameRefIndex(self.fixture.root, fast=fast)
+            try:
+                patterns = [r"^print\(a\)$", r"\Aprint\(a\)\Z", r"(?<!\n)print\(a\)(?!\n)"]
+                if sys.version_info >= (3, 11):
+                    patterns.extend([r"print\(a\)(?>\nreturn|)\B", r"print\(a\)(?:\nreturn)?+\B"])
+                for pattern in patterns:
+                    result = _dispatch_tool(idx, "search", {"mode": "text", "query": pattern})
+                    self.assertEqual([(h["line"], h["text"]) for h in result["matches"]],
+                                     [(2, "print(a)")], pattern)
+                self.assertEqual(idx.search_scripts(r"print\(a\)\nreturn")["count"], 0)
+                if fast:
+                    self.assertFalse(idx._full_loaded)
+            finally:
+                if idx._db is not None:
+                    idx._db.close()
 
     def test_live_exporter_wire_format_gamecontext(self):
         # tests/fixtures/live_game_context.json is a trimmed slice of gameContext written by the real Luau exporter
@@ -3402,6 +4478,40 @@ class RenderFixTests(unittest.TestCase):
                                           lambda i: "Players/Moonfox/PlayerGui/Guard")
         self.assertNotIn("Moonfox", text)
         self.assertIn("Players/&lt;LocalPlayer&gt;/PlayerGui/Guard", text)
+
+    def test_animation_hooks_clone_normalization_and_budget(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.animhooks import build_animation_hooks, render_animation_hooks_markdown
+        src = 'local t = a:LoadAnimation(x)\nt:GetMarkerReachedSignal("Hit"):Connect(function() R:FireServer() end)\n'
+
+        def node(i, logical, text=src):
+            return NS(id=i, logical=logical, missing=False, text=text)
+
+        hooks = build_animation_hooks(NS(scripts=[node("a", "Players/Moonfox/PlayerGui/Hud/Combat"), node("b", "StarterGui/Hud/Combat")]))
+        self.assertEqual([h["path"] for h in hooks], ["StarterGui/Hud/Combat"])
+        self.assertNotIn("Moonfox", render_animation_hooks_markdown(hooks))
+        self.assertIn("No animation event hooks found", render_animation_hooks_markdown([]))
+        many = build_animation_hooks(NS(scripts=[node(f"s{i}", f"StarterGui/Big/S{i:04d}", src.replace("Hit", f"M{i}")) for i in range(600)]))
+        self.assertEqual(len(many), 600)
+        page = render_animation_hooks_markdown(many)
+        self.assertLessEqual(len(page.encode("utf-8")), ref.PAGE_BYTES)
+        self.assertIn("more hook(s) in graph.json", page)
+
+    def test_animation_hooks_skip_comments_and_find_handler_remote(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.animhooks import build_animation_hooks
+
+        def hooks_for(src):
+            return build_animation_hooks(NS(scripts=[NS(id="s", logical="StarterGui/Hud/Anim", missing=False, text=src)]))
+
+        self.assertEqual(hooks_for('--[[\nt:GetMarkerReachedSignal("Dead"):Connect(function() end)\n]]'), [])
+        self.assertEqual(hooks_for('x=1 -- t:GetMarkerReachedSignal("Dead"):Connect(f)'), [])
+        string_comment = hooks_for('local s="--" t:GetMarkerReachedSignal("A"):Connect(f)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in string_comment], [("A", "f")])
+        nested = hooks_for('t:GetMarkerReachedSignal("H"):Connect(function() pcall(function() x() end) Remote:FireServer() end)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in nested], [("H", "Remote:FireServer")])
+        legend = hooks_for('t:GetMarkerReachedSignal("H"):Connect(function() send(legend) Remote:FireServer() end)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in legend], [("H", "Remote:FireServer")])
 
     def test_state_bus_rows_dedupe_cloned_sites(self):
         from potassium_ref_pkg.render import _dedupe_bus
