@@ -10,7 +10,7 @@ from __future__ import annotations
 import bisect
 from collections import defaultdict
 import re
-from .model import is_roblox_core_segments
+from .model import is_roblox_core_segments, source_lines
 
 _ANON_LOCAL_RE = re.compile(r"\blocal\s+(?:v_u_\d+|p_u_\d+|var_?\d+|arg_?\d+|upval_?\d+|L_\d+_|l_\d+|v\d+|u\d+|p\d+)\b")
 _LOCAL_IDENT_RE = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -221,7 +221,7 @@ def script_context(node) -> str:
 def extract_script_semantics(node) -> dict:
     """Fast per-script semantic extraction (cached by sha256 by caller)."""
     text = node.text or ""
-    lines = text.splitlines()
+    lines = source_lines(text)
     line_count = len(lines)
     provenance = detect_provenance(text, node.missing)
     anon_locals = 0
