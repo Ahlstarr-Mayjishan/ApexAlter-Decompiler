@@ -13,6 +13,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -727,6 +728,110 @@ class UndeclaredLocals(unittest.TestCase):
         self.assertEqual(rt.undeclared_locals(orig, orig), [])
 
 
+class BranchAndAlignEdges(unittest.TestCase):
+    """Hand-built bytecode for _tokens edge cases, and the _align / merge_functions bounds."""
+
+    @staticmethod
+    def word(name, a=0, b=0, c=0):
+        return rt.OP[name] | a << 8 | b << 16 | c << 24
+
+    @classmethod
+    def flow_of(cls, code, params=0):
+        p = rt.Proto(0, params, 0, False, code, [], [], 1, None)
+        p.tokens, p.flow = rt._tokens(p, 1, [p])
+        return p
+
+    def test_jumpx_negative_e(self):
+        # JUMPX E is 24 bits signed (bit 31 of the word); -2 from pc 1 lands on pc 0.
+        # Patched by hand: luau-compile only emits JUMPX for jumps beyond D's range.
+        jumpx = rt.OP["JUMPX"] | (0xFFFFFE << 8)
+        p = self.flow_of([self.word("LOADNIL"), jumpx, self.word("RETURN", 0, 1)])
+        self.assertTrue(any(t.endswith(".back1") for t in p.flow), p.flow)
+        self.assertNotIn("invalid backward branch target", p.unproven)
+
+    def test_forgprep_loop_minus_one(self):
+        # FORGPREP jumping to itself: no FORGLOOP to read the variable count from.
+        # Register 3 would be the first loop variable; it must stay unknown.
+        code = [self.word("FORGPREP", 0, 0xFF, 0xFF), self.word("RETURN", 3, 2)]
+        p = self.flow_of(code)  # must not raise
+        self.assertEqual(p.flow[-1], "ret@?")
+
+    def test_namecall_self_unknown(self):
+        # NAMECALL A, B: B has no known origin, so A+1 (self) must not keep the older LOADNIL value.
+        code = [self.word("LOADNIL", 1), self.word("NAMECALL", 0, 5), 0, self.word("RETURN", 1, 2)]
+        p = self.flow_of(code)
+        self.assertEqual(p.flow[-1], "ret@?")
+
+    def test_align_budget(self):
+        def chunk(n, name):
+            protos = [rt.Proto(i, 0, 0, False, [], [], [], 1, "dup") for i in range(n - 1)]
+            protos.append(rt.Proto(n - 1, 1, 0, False, [], [], [], 1, name))
+            return rt.Chunk(0, 0, protos, 0)
+
+        orig, cand = chunk(600, "only"), chunk(601, "only")  # repeated key + one unique key
+        start = time.perf_counter()
+        pairs = rt._align(list(range(600)), list(range(601)), orig, cand)
+        self.assertLess(time.perf_counter() - start, 5)
+        self.assertIn((599, 600), pairs)
+
+    def test_merge_early_return(self):
+        orig = load("sample.bin")
+        fns = [{"index": i, "score": 0.9} for i in rt._preorder(orig)]
+        results = [{"candidate": "a", "score": 0.9, "functions": fns, "counts": {"exact": 0}},
+                   {"candidate": "b", "score": 0.9, "functions": fns, "counts": {"exact": 0}}]  # fmt: skip
+        merged = rt.merge_functions(orig, Path("stub"), [("a", b""), ("b", b"")], results, 0, [])
+        self.assertEqual(merged["tried"], 0)
+        self.assertIsNone(merged["functions"])
+        self.assertIn("counts", merged)
+
+    def test_diagnose_failure_still_writes_reports_and_exits_1(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import roundtrip_bench as bench
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.luau").touch()
+            args = ["--bench-dir", tmp, "--bin", tmp, "--corpus", tmp, "--luau", "fake", "--luau-compile", "fake",
+                    "--diagnose", "--json", str(root / "report.json"), "--md", str(root / "report.md")]
+            with patch.object(bench, "_load_bench") as loader, patch.object(bench.subprocess, "run") as compile_case:
+                harness = loader.return_value
+                harness.load_tools.return_value = ([SimpleNamespace(name="mock")], [])
+                harness.run_script.return_value = (0, b"")
+                harness.run_tool.return_value = SimpleNamespace(produced=False, timed_out=True)
+                compile_case.return_value = SimpleNamespace(returncode=0, stdout=b"ok")
+                with patch.object(bench.rt, "score_folder", return_value={"scripts": [], "totals": {}}), \
+                        patch.object(bench, "diagnose", side_effect=RuntimeError("boom")):
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(bench.main(args), 1)
+                self.assertIn("diagnose failed", err.getvalue())
+                self.assertIn("diagnose failed (RuntimeError: boom)", (root / "report.md").read_text())
+                self.assertTrue((root / "report.json").exists())
+
+
+class CompileLaunchErrors(unittest.TestCase):
+    def run_with(self, effects):
+        from unittest.mock import patch
+        ok = type("P", (), {"returncode": 0, "stdout": b"\x06ok", "stderr": b""})()
+        side = [ok if e is None else e for e in effects]
+        with patch.object(rt.subprocess, "run", side_effect=side) as run, patch.object(rt.time, "sleep"):
+            try:
+                return rt.compile_source(Path("fake"), b"return 1", 1), run.call_count
+            except rt.CompilerMissing:
+                return "missing", run.call_count
+
+    def test_environment_errors_are_compiler_missing(self):
+        for exc in (FileNotFoundError(), NotADirectoryError(), PermissionError()):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertEqual(self.run_with([exc]), ("missing", 1))
+
+    def test_transient_error_is_retried_once(self):
+        self.assertEqual(self.run_with([OSError("locked"), None]), ((b"\x06ok", None), 2))
+        self.assertEqual(self.run_with([OSError("locked"), OSError("locked")]), ((None, "compile-launch-error"), 2))
+        self.assertEqual(self.run_with([OSError("locked"), FileNotFoundError()]), ("missing", 2))
+
+
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
     def test_benchmark_real_scorer_coverage(self):
@@ -766,6 +871,15 @@ class WithCompiler(unittest.TestCase):
         orig = load("sample.bin")
         self.assertEqual(rt.check_source(orig, COMPILER, (FIX / "sample-renamed.luau").read_bytes())["score"], 1.0)
         self.assertLess(rt.check_source(orig, COMPILER, (FIX / "sample-swapped.luau").read_bytes())["score"], 1.0)
+
+    def test_forward_jump_skip_token(self):
+        src = b"local function f(x)\n\tif x then g(1) else g(2) end\n\tg(3)\nend\nreturn f\n"
+        binary, err = rt.compile_source(COMPILER, src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        jumps = [t for p in orig.protos for t in p.flow if t.startswith("j.skip")]  # unconditional JUMP over the else arm
+        self.assertTrue(jumps, [p.flow for p in orig.protos])
+        self.assertEqual(rt.check_source(orig, COMPILER, src)["score"], 1.0)
 
     def test_o2_original_matches_its_source(self):
         orig = load("sample-O2.bin")

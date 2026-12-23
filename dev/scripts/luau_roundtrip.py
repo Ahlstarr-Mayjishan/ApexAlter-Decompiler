@@ -82,6 +82,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from array import array
 from collections import Counter
 from dataclasses import dataclass, field
@@ -104,6 +105,7 @@ OPT_LEVELS = (1, 2)
 COMPILE_TIMEOUT_S = 60
 EXACT, CLOSE, DIFFERS = 1.0, 0.9, 0.6
 BIG_SEQUENCE = 20000  # tokens; above this the sequence ratio uses the cheap upper bound
+ALIGN_PAIR_BUDGET = 20_000  # similarity comparisons per group; worst case (all keys differ) 1.9 s, largest real group 116 (Dec 2026)
 
 # --------------------------------------------------------------------------- opcodes
 # Order of LuauOpcode in Common/include/Luau/Bytecode.h (luau-lang/luau, Dec 2026).
@@ -410,17 +412,22 @@ def _resolve_upvalues(protos: list[Proto], captures: dict[int, tuple[int, list[s
     """
     memo: dict[tuple[int, int], str] = {}
 
-    def describe(index: int, slot: int, depth: int = 0) -> str:
-        if (index, slot) in memo:
-            return memo[(index, slot)]
-        parent, slots = captures.get(index, (None, []))
-        text = slots[slot] if slot < len(slots) else "?"
-        if text.startswith("up:u"):
-            if parent is None or depth >= 50:
-                return "?"
-            text = "up:" + describe(parent, int(text[4:]), depth + 1)
-        memo[(index, slot)] = text
-        return text
+    def describe(index: int, slot: int) -> str:
+        # Cache only complete queries. Intermediate slots have a different
+        # remaining depth budget and must not inherit a truncated answer.
+        key = (index, slot)
+        if key not in memo:
+            for depth in range(51):
+                parent, slots = captures.get(index, (None, []))
+                text = slots[slot] if slot < len(slots) else "?"
+                if not text.startswith("up:u"):
+                    break
+                if parent is None or depth == 50:
+                    text = "?"
+                    break
+                index, slot = parent, int(text[4:])
+            memo[key] = "up:" * depth + text
+        return memo[key]
 
     def resolve_slot(p: Proto, match: re.Match) -> str:
         value = describe(p.index, int(match.group(1)))
@@ -592,7 +599,7 @@ def _tokens(
                 flow.append(f"op{op}")
             elif op == OP["MOVE"]:
                 written[a] = pc
-                if pc == conditional_move and values.get(a) != values.get(b):
+                if pc == conditional_move and a != b and origin(a) != origin(b):
                     # A one-instruction branch can skip this assignment. Record
                     # both incoming values and give the join its own identity.
                     flow[-1] += f".select:{origin(a)}:{origin(b)}"
@@ -730,27 +737,34 @@ def _tokens(
             out.append(SIMPLE[name])
         else:
             out.append(name.lower())
-        conditional = name in BRANCH or name.startswith("JUMPXEQK")
-        if conditional and d >= 0:
-            forward.setdefault(pc + 1 + d, []).append(start)
-        elif d < 0 and (conditional or name in ("JUMPBACK", "FORNLOOP", "FORGLOOP")):
-            target = pc + 1 + d
-            if target < 0 or positions[target] < 0:
-                p.unproven.append("invalid loop target")
+        # Match cfg.rs branch_info: JUMPX has signed E, other jumps have signed D.
+        # Compare distances in emitted tokens so ignored instructions do not shift them.
+        if name in BRANCH or name.startswith(("JUMPXEQK", "FORGPREP")) or name in (
+            "JUMP", "JUMPX", "JUMPBACK", "FORNPREP", "FORNLOOP", "FORGLOOP"
+        ):
+            offset = d
+            if name == "JUMPX":
+                offset = (w >> 8) - (1 << 24 if w & 0x80000000 else 0)
+            target = pc + 1 + offset
+            if offset >= 0:
+                forward.setdefault(target, []).append(start)
+            elif target < 0 or positions[target] < 0:
+                p.unproven.append("invalid backward branch target")
             else:
                 source += f".back{start - positions[target]}"
-        if name not in NO_WRITE:
-            written[a] = pc
+        # NAMECALL snapshots self at the read, before emitting the method lookup.
+        is_namecall = name in ("NAMECALL", "NAMECALLUDATA")
+        if is_namecall:
+            self_value = (f":cell{ref_cells[b]}:at{len(flow)}", produced) if b in ref_cells else values.get(b)
         closure_flow = len(flow) if name in ("NEWCLOSURE", "DUPCLOSURE") and len(out) > start else None
         if len(out) > start:
             flow.extend(t + (source if n == 0 and source != "@" else "") for n, t in enumerate(out[start:]))
-        self_value = values.get(b) if name in ("NAMECALL", "NAMECALLUDATA") else None
         targets = _writes(name, a, b, c, aux)
         if name.startswith("FORGPREP"):
             # the loop body sits between FORGPREP and the FORGLOOP it jumps to, whose AUX
             # holds the number of loop variables; they are written at A+3.. before the body runs
             loop = pc + 1 + d
-            count = code[loop + 1] & 0xFF if 0 <= loop + 1 < n and ((code[loop] & 0xFF) * key) & 0xFF == OP["FORGLOOP"] else 0
+            count = code[loop + 1] & 0xFF if 0 <= loop < n - 1 and ((code[loop] & 0xFF) * key) & 0xFF == OP["FORGLOOP"] else 0
             targets = range(a + 3, a + 3 + count)
         if ref_cells:
             for slot, r in enumerate(targets):
@@ -762,17 +776,23 @@ def _tokens(
         if name in ("CALL", "CALLFB", "GETVARARGS") and targets:
             produced += 1
             for slot, r in enumerate(targets):
+                written[r] = pc
                 values[r] = (f":result{slot + 1}" if slot else "w", produced)
         else:
             for r in targets:
+                written[r] = pc
                 produced += 1
                 values[r] = ("w", produced)
         if (name in ("CALL", "CALLFB") and c == 0) or (name == "GETVARARGS" and b == 0):
             top = a
-        if self_value is not None:
-            values[a + 1] = self_value  # NAMECALL also copies the object into A+1 as self
+        if is_namecall:
+            written[a + 1] = pc
+            if self_value is None:
+                values.pop(a + 1, None)
+            else:
+                values[a + 1] = self_value
     if forward:
-        p.unproven.append("conditional branch target is not an instruction")
+        p.unproven.append("forward branch target is not an instruction")
     return out, flow
 
 
@@ -841,8 +861,29 @@ def _align(orig_ids: list[int], cand_ids: list[int], orig: Chunk, cand: Chunk) -
     a = [key(orig, i) for i in orig_ids]
     b = [key(cand, i) for i in cand_ids]
     pairs: list[tuple[int, int | None]] = []
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        if tag == "replace" and i2 - i1 != j2 - j1:
+    remaining = ALIGN_PAIR_BUDGET
+    frequencies = Counter(b)
+    if sum(frequencies[k] for k in a) > ALIGN_PAIR_BUDGET:
+        # Repeated anonymous signatures can make the matcher itself quadratic.
+        # Preserve unique signatures in order even when a helper shifts the rest.
+        positions = {k: j for j, k in enumerate(b) if frequencies[k] == 1}
+        original_counts = Counter(a)
+        opcodes = []
+        start_a = start_b = 0
+        for i, k in enumerate(a):
+            j = positions.get(k)
+            if j is None or j < start_b or original_counts[k] != 1:
+                continue
+            opcodes.append(("replace", start_a, i, start_b, j))
+            opcodes.append(("equal", i, i + 1, j, j + 1))
+            start_a, start_b = i + 1, j + 1
+        opcodes.append(("replace", start_a, len(a), start_b, len(b)))
+    else:
+        opcodes = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    for tag, i1, i2, j1, j2 in opcodes:
+        cost = (i2 - i1) * (j2 - j1)
+        if tag == "replace" and i2 - i1 != j2 - j1 and cost <= remaining:
+            remaining -= cost
             # uneven block: pair by similarity, not position (an extra helper would shift everything)
             block = {}
             options = sorted(
@@ -865,6 +906,8 @@ def _align(orig_ids: list[int], cand_ids: list[int], orig: Chunk, cand: Chunk) -
     # a function whose key changed (an extra capture, a lost name) still has its best partner among the leftovers
     used = {c for _, c in pairs if c is not None}
     left = [c for c in cand_ids if c not in used]
+    if len(left) * sum(c is None for _, c in pairs) > remaining:
+        return pairs
     for n, (o, c) in enumerate(pairs):
         if c is not None or not left:
             continue
@@ -969,15 +1012,33 @@ class CompilerMissing(Exception):
 def find_compiler(explicit: str | None = None) -> Path:
     for cand in (explicit, os.environ.get("LUAU_COMPILE")):
         if cand:
-            path = Path(cand)
+            path = Path(cand).expanduser()
             if path.is_file():
-                return path
-            raise CompilerMissing(f"luau-compile not found at {cand}")
+                return path.absolute()
+            found = shutil.which(cand)
+            if found:
+                return Path(found).absolute()
+            raise CompilerMissing("luau-compile not found at the configured location")
     for name in ("luau-compile", "luau-compile.exe"):
         found = shutil.which(name)
         if found:
             return Path(found)
     raise CompilerMissing("luau-compile not found (use --luau-compile or LUAU_COMPILE)")
+
+
+def run_compiler(cmd: list[str], **kwargs) -> subprocess.CompletedProcess | None:
+    """subprocess.run for luau-compile. A missing or unusable binary raises CompilerMissing; any other
+    launch error (sharing violation, antivirus lock) is retried once, then returns None for this case only."""
+    for attempt in (0, 1):
+        try:
+            return subprocess.run(cmd, **kwargs)
+        except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+            raise CompilerMissing(f"cannot launch luau-compile ({type(exc).__name__})") from exc
+        except OSError:
+            if attempt:
+                return None
+            time.sleep(0.2)
+    return None
 
 
 def compile_source(compiler: Path, source: bytes, level: int, debug: int = 1) -> tuple[bytes | None, str | None]:
@@ -986,7 +1047,7 @@ def compile_source(compiler: Path, source: bytes, level: int, debug: int = 1) ->
         path = Path(tmp) / "candidate.luau"
         path.write_bytes(source)
         try:
-            run = subprocess.run(
+            run = run_compiler(
                 [str(compiler), "--binary", f"-O{level}", f"-g{debug}", str(path)],
                 capture_output=True,
                 timeout=COMPILE_TIMEOUT_S,
@@ -994,6 +1055,8 @@ def compile_source(compiler: Path, source: bytes, level: int, debug: int = 1) ->
             )
         except subprocess.TimeoutExpired:
             return None, "compile-timeout"
+    if run is None:
+        return None, "compile-launch-error"
     out = run.stdout
     if run.returncode != 0 or not out or out[0] == 0:
         message = (out[1:] if out[:1] == b"\0" else run.stderr or out).decode("utf-8", "replace")
@@ -1390,10 +1453,26 @@ def merge_functions(
     current = results[best]
     if current.get("error"):
         return {"score": current["score"], "base": current["candidate"], "swapped": {}, "tried": 0, "source": None,
-                "skipped": {"baseError": 1}}
-    base_src = candidates[best][1]
+                "skipped": {"baseError": 1}, "counts": current["counts"], "functions": None}
     exact_only = current["score"] < EXACT
-    base = _layout(orig, compiler, base_src)
+    # Only the current scores change after a splice. Keep the first donor
+    # on ties, including the original base if a later splice lowers a child.
+    donors: dict[int, tuple[int, float]] = {}
+    for ci, result in enumerate(results):
+        if result.get("error"):
+            continue
+        for fn in result["functions"]:
+            index, score = fn["index"], fn["score"]
+            if exact_only and score < EXACT:
+                continue
+            if index not in donors or score > donors[index][1]:
+                donors[index] = (ci, score)
+    cur_scores = {f["index"]: f["score"] for f in current["functions"]}
+    order = _preorder(orig)
+    if not any(i in donors and donors[i][1] > cur_scores.get(i, 0.0) + MIN_GAIN for i in order):
+        return {"score": current["score"], "base": current["candidate"], "swapped": {}, "tried": 0,
+                "source": None, "skipped": {}, "counts": current["counts"], "functions": None}
+    base = _layout(orig, compiler, candidates[best][1])
     alts: dict[int, _Layout | None] = {}
     swapped: Counter = Counter()
     skipped: Counter = Counter()  # why a better function was not swapped in
@@ -1402,21 +1481,13 @@ def merge_functions(
     if base is None:
         skipped["baseLayout"] += 1
     else:
-        cur_scores = {f["index"]: f["score"] for f in current["functions"]}
-        for index in _preorder(orig):  # source order: a parent is tried before its children
+        alts[best] = base
+        for index in order:  # source order: a parent is tried before its children
             if tried >= MERGE_MAX_TRIES:
                 break
             here = cur_scores.get(index, 0.0)
-            # best other candidate for this function
-            best_other = None
-            for ci, res in enumerate(results):
-                f = next((x for x in res["functions"] if x["index"] == index), None)
-                if exact_only and (f is None or f["score"] < EXACT):
-                    continue  # a guess from another decompiler is no better than the trusted guess
-                if f and not res.get("error") and f["score"] > here + MIN_GAIN:
-                    if best_other is None or f["score"] > best_other[1]:
-                        best_other = (ci, f["score"])
-            if best_other is None:
+            best_other = donors.get(index)
+            if best_other is None or best_other[1] <= here + MIN_GAIN:
                 continue
             ci = best_other[0]
             if ci not in alts:
@@ -1429,7 +1500,8 @@ def merge_functions(
                 skipped["noSpan"] += 1
                 continue
             tried += 1
-            res = check_source(orig, compiler, text.encode("utf-8"))
+            raw = text.encode("utf-8")
+            res = check_source(orig, compiler, raw)
             if res.get("error"):
                 skipped["compileError"] += 1
                 continue
@@ -1438,7 +1510,7 @@ def merge_functions(
                 if len(no_gain) < 20:
                     no_gain.append(_no_gain_note(index, results[ci], current, res, base, alts[ci]))
                 continue
-            new_base = _layout(orig, compiler, text.encode("utf-8"))
+            new_base = _layout(orig, compiler, raw)
             if new_base is None:
                 skipped["relayout"] += 1
                 continue
@@ -1492,22 +1564,29 @@ def difference_kind(op: Proto, cp: Proto | None) -> tuple[str, str]:
     leaked = undeclared_locals(op.tokens, cp.tokens)
     if leaked:  # first: it also shows up as a lost upvalue, but this is the cause
         return "undeclared local", ", ".join(leaked[:3])
-    sig = [
-        name
-        for name, same in (
-            ("params", op.num_params == cp.num_params),
-            ("upvalues", op.nups == cp.nups),
-            ("vararg", op.is_vararg == cp.is_vararg),
-            ("children", len(op.children) == len(cp.children)),
-        )
-        if not same
-    ]
+    fields = {"params": (op.num_params, cp.num_params), "upvalues": (op.nups, cp.nups),
+              "vararg": (op.is_vararg, cp.is_vararg), "children": (len(op.children), len(cp.children))}
+    sig = {name: f"{name} {a}->{b}" for name, (a, b) in fields.items() if a != b}
     if sig:
-        return "signature: " + "+".join(sig), f"upvalues {op.nups}->{cp.nups}, children {len(op.children)}->{len(cp.children)}"
-    if op.flow == cp.flow:
-        return "types only", ""
-    sm = difflib.SequenceMatcher(None, op.flow, cp.flow, autojunk=False)
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        return "signature: " + "+".join(sig), ", ".join(sig.values())
+    left, right = op.flow or op.tokens, cp.flow or cp.tokens
+    if left == right:
+        if op.unproven or cp.unproven:
+            return "insufficient evidence", (op.unproven or cp.unproven)[0]
+        if _consts(op.tokens) != _consts(cp.tokens):
+            return "constants", ""
+        if op.types and cp.types and op.types.informative and cp.types.informative and op.types.params != cp.types.params:
+            return "types only", ""
+        return "no difference", ""
+    if len(left) + len(right) > BIG_SEQUENCE:
+        # Only the first divergence is needed; avoid a full diff of repetitive code.
+        n = min(len(left), len(right))
+        i = next((k for k in range(n) if left[k] != right[k]), n)
+        tag = "mismatch" if i < n else ("insert" if len(left) < len(right) else "delete")
+        opcodes = [(tag, i, len(left), i, len(right))]
+    else:
+        opcodes = difflib.SequenceMatcher(None, left, right, autojunk=False).get_opcodes()
+    for tag, i1, i2, j1, j2 in opcodes:
         if tag == "equal":
             continue
         a, b = op.tokens[i1 : min(i2, i1 + 2)], cp.tokens[j1 : min(j2, j1 + 2)]
@@ -1523,8 +1602,7 @@ def _read_manifest(root: Path) -> list[dict]:
     path = root / "manifest.partial.jsonl"
     if not path.is_file():
         raise SystemExit(f"{root}: not a Native Exporter folder (manifest.partial.jsonl missing)")
-    records: dict[str, dict] = {}
-    order: list[str] = []
+    records: dict[tuple[str, str | int], dict] = {}
     for line in path.read_text("utf-8-sig", errors="replace").splitlines():
         line = line.strip()
         if not line:
@@ -1533,18 +1611,30 @@ def _read_manifest(root: Path) -> list[dict]:
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
-        key = rec.get("robloxPath") or json.dumps(rec.get("pathSegments")) or str(len(order))
-        if key not in records:
-            order.append(key)
+        if not isinstance(rec, dict):
+            continue
+        rpath = _record_path(rec)
+        segments = rec.get("pathSegments")
+        if rpath:
+            key = ("path", rpath)
+        elif isinstance(segments, list) and segments:
+            key = ("segments", json.dumps(segments))
+        else:
+            key = ("anonymous", len(records))
         records[key] = rec  # later lines replace earlier ones (resumed runs)
-    return [records[k] for k in order]
+    return list(records.values())
 
 
-def _inside(root: Path, relative: str | None) -> Path | None:
-    if not relative:
+def _record_path(rec: dict) -> str | None:
+    value = rec.get("robloxPath")
+    return value if isinstance(value, str) and value else None
+
+
+def _inside(root: Path, relative: object) -> Path | None:
+    if not isinstance(relative, str) or not relative:
         return None
     rel = Path(relative)
-    if rel.is_absolute() or ".." in rel.parts:
+    if rel.anchor or ".." in rel.parts:
         return None
     path = root / rel
     return path if path.is_file() else None
@@ -1614,12 +1704,20 @@ def _script_entry(result: dict, texts: bool = False) -> tuple[dict, bytes | None
     return entry, source
 
 
+def _alt_names(alts: list[tuple[str, Path]]) -> set[str]:
+    names = {name for name, _ in alts}
+    if len(names) != len(alts) or any(not name or Path(name).name != name or name == ".." for name in names):
+        raise ValueError("alternative decompiler names must be unique, nonempty directory names")
+    return names
+
+
 def score_export(
     root: Path, compiler: Path, alts: list[tuple[str, Path]], progress=None, merge: bool = False
 ) -> tuple[dict, dict[str, bytes]]:
     """Score every script of an export. Returns the report and, with ``merge``, merged sources by robloxPath."""
     scripts = []
     merged_sources: dict[str, bytes] = {}
+    alt_names = _alt_names(alts)
     totals = Counter()
     for n, rec in enumerate(_read_manifest(root)):
         bc_path = _inside(root, rec.get("bytecodeFile"))
@@ -1634,17 +1732,23 @@ def score_export(
         candidates: list[tuple[str, bytes]] = []
         src = _inside(root, rec.get("sourceFile"))
         if src is not None:
-            candidates.append((rec.get("decompiler") or "potassium", src.read_bytes()))
+            primary = rec.get("decompiler")
+            if not isinstance(primary, str) or not primary:
+                primary = "potassium"
+            while primary in alt_names:
+                primary = "primary:" + primary
+            candidates.append((primary, src.read_bytes()))
         candidates.extend(_alt_sources(alts, bc_path.stem))
         if not candidates:
             totals["noCandidate"] += 1
             continue
         result = pick(orig, compiler, candidates, merge=merge)
         entry, merged_source = _script_entry(result)
-        entry = {"robloxPath": rec.get("robloxPath"), "bytecodeFile": rec.get("bytecodeFile"),
+        path = _record_path(rec)
+        entry = {"robloxPath": path, "bytecodeFile": rec.get("bytecodeFile"),
                  "sourceFile": rec.get("sourceFile"), **entry}  # fmt: skip
-        if merged_source is not None and rec.get("robloxPath"):
-            merged_sources[rec["robloxPath"]] = merged_source
+        if merged_source is not None and path:
+            merged_sources[path] = merged_source
         scripts.append(entry)
         _tally(totals, result)
         if result["best"] and src is not None and result["best"] != candidates[0][0]:
@@ -1665,7 +1769,24 @@ def _alt_sources(alts: list[tuple[str, Path]], stem: str) -> list[tuple[str, byt
     return out
 
 
-BYTECODE_SUFFIXES = (".bin", ".luauc", ".bytecode")
+BYTECODE_SUFFIXES = (".bin", ".luac", ".luauc", ".bytecode")
+
+
+class OutputConflict(ValueError):
+    """A requested output would overwrite an input or another output."""
+
+
+def write_output(path: Path, data: str | bytes) -> None:
+    """Replace a single output atomically without truncating linked files."""
+    stream = tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False)
+    pending = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data.replace("\n", os.linesep).encode("utf-8") if isinstance(data, str) else data)
+        pending.replace(path)
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        raise
 
 
 def score_folder(
@@ -1680,7 +1801,13 @@ def score_folder(
     """
     totals = Counter()
     scripts = []
-    for bc_path in sorted(p for p in folder.iterdir() if p.suffix in BYTECODE_SUFFIXES and p.is_file()):
+    _alt_names(alts)
+    files = sorted(p for p in folder.iterdir() if p.suffix.lower() in BYTECODE_SUFFIXES and p.is_file())
+    if out is not None and len({p.with_suffix(".luau") for p in files}) != len(files):
+        raise OutputConflict("--write-merged requires unique bytecode stems")
+    if out is not None and any(out.resolve() == alt.resolve() for _, alt in alts):
+        raise OutputConflict("--write-merged must be separate from the alternative source directories")
+    for bc_path in files:
         try:
             orig = parse(bc_path.read_bytes())
         except DecodeError:
@@ -1705,9 +1832,9 @@ def score_folder(
             totals["scriptNoWinner"] += 1
         if out is not None:
             out.mkdir(parents=True, exist_ok=True)
-            best_source = merged_source or dict(candidates).get(result["best"])
+            best_source = merged_source if merged_source is not None else dict(candidates).get(result["best"])
             if best_source is not None:
-                (out / f"{bc_path.stem}.luau").write_bytes(best_source)
+                write_output(out / f"{bc_path.stem}.luau", best_source)
     return {"schema": SCHEMA, "totals": dict(sorted(totals.items())), "scripts": scripts}
 
 
@@ -1721,15 +1848,29 @@ def write_best(
     """
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty")
+    _alt_names(alts)
     alt_dirs = dict(alts)
-    best_by_path = {s["robloxPath"]: s for s in report["scripts"]}
+    best_by_path = {s["robloxPath"]: s for s in report["scripts"] if _record_path(s)}
+    records = _read_manifest(root)
+    reserved = {Path(r[k]) for r in records for k in ("sourceFile", "bytecodeFile") if isinstance(r.get(k), str)}
+    suffixes = Counter()
+
+    def allocate_source(tag: str, stem: str) -> str:
+        base = Path("sources") / f"roundtrip-{tag}" / f"{stem}.luau"
+        rel = base
+        while rel in reserved:
+            suffixes[base] += 1
+            rel = base.with_name(f"{stem}-{suffixes[base] + 1}.luau")
+        reserved.add(rel)
+        return rel.as_posix()
+
     out.mkdir(parents=True, exist_ok=True)
     for name in ("manifest.json", "remotes.json", "remotes.partial.jsonl", "summary.json"):
         if (root / name).is_file():
             shutil.copy2(root / name, out / name)
     changed = 0
     lines = []
-    for rec in _read_manifest(root):
+    for rec in records:
         rec = dict(rec)
         for key in ("sourceFile", "bytecodeFile"):
             src = _inside(root, rec.get(key))
@@ -1738,12 +1879,15 @@ def write_best(
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if not dst.exists():
                     shutil.copy2(src, dst)
-        entry = best_by_path.get(rec.get("robloxPath"))
+        path = _record_path(rec)
+        entry = best_by_path.get(path) if path else None
         winner = entry and entry["best"]
-        merged_source = (merged or {}).get(rec.get("robloxPath"))
+        if entry and not any(c["candidate"] == winner and not c.get("error") for c in entry["candidates"]):
+            winner = None
+        merged_source = (merged or {}).get(path) if path else None
         if merged_source is not None and entry and entry.get("bytecodeFile"):
             stem = Path(entry["bytecodeFile"]).stem
-            rel = f"sources/roundtrip-merged/{stem}.luau"
+            rel = allocate_source("merged", stem)
             (out / rel).parent.mkdir(parents=True, exist_ok=True)
             (out / rel).write_bytes(merged_source)
             rec["sourceFile"] = rel
@@ -1755,7 +1899,7 @@ def write_best(
             for ext in (".luau", ".lua"):
                 alt = alt_dirs[winner] / f"{stem}{ext}"
                 if alt.is_file():
-                    rel = f"sources/roundtrip-{winner}/{stem}.luau"
+                    rel = allocate_source(winner, stem)
                     (out / rel).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(alt, out / rel)
                     rec["sourceFile"] = rel
@@ -1773,7 +1917,8 @@ def write_best(
 
 def type_report(files: list[Path]) -> dict:
     """Function types kept in bytecode: hints for decompiled code (parameter and local types)."""
-    totals: Counter = Counter()
+    totals = dict.fromkeys(("files", "functions", "functionsWithTypeInfo", "functionsWithTypes",
+                            "scripts", "scriptsWithTypes", "unreadable"), 0)
     type_counts: Counter = Counter()
     scripts = []
     for f in files:
@@ -1807,20 +1952,73 @@ def type_report(files: list[Path]) -> dict:
         if functions:
             totals["scriptsWithTypes"] += 1
             scripts.append({"file": str(f), "functions": functions})
-    return {"schema": SCHEMA, "totals": dict(sorted(totals.items())), "types": dict(type_counts.most_common()), "scripts": scripts}
+    ordered = dict(sorted(type_counts.items(), key=lambda item: (-item[1], item[0])))
+    return {"schema": SCHEMA, "totals": totals, "types": ordered, "scripts": scripts}
 
 
 def _bytecode_files(paths: list[Path]) -> list[Path]:
-    out: list[Path] = []
+    # Preserve the first spelling when directory and explicit inputs overlap.
+    files: dict[Path, Path] = {}
     for p in paths:
         if p.is_dir():
-            out.extend(f for f in sorted(p.rglob("*")) if f.is_file() and f.suffix.lower() in (".bin", ".luac", ".bytecode"))
+            for f in sorted(p.rglob("*")):
+                if f.suffix.lower() in BYTECODE_SUFFIXES and f.is_file():
+                    files.setdefault(_canonical_input(f), f)
         else:
-            out.append(p)
-    return out
+            files.setdefault(_canonical_input(p), p)
+    return list(files.values())
+
+
+def _canonical_input(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path  # type_report counts unreadable inputs
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return a.samefile(b)
+    except FileNotFoundError:
+        return a.resolve() == b.resolve()
 
 
 # --------------------------------------------------------------------------- CLI
+
+
+def _guard_report(args, out: Path, alts: list[tuple[str, Path]]) -> None:
+    target = out.resolve()
+    if args.cmd == "export" and args.write_best and target.is_relative_to(args.write_best.resolve()):
+        raise OutputConflict("--out would populate the empty --write-best directory")
+    if args.cmd == "folder" and args.write_merged and target.parent == args.write_merged.resolve():
+        if target.suffix.lower() == ".luau":
+            raise OutputConflict("--out must not overwrite merged source")
+    if not out.exists():
+        return
+    if not out.is_file():
+        raise OutputConflict("--out must be a regular file")
+    report_stat = out.stat()
+
+    def protect(path: Path) -> None:
+        if path.is_file() and os.path.samestat(report_stat, path.stat()):
+            raise OutputConflict("--out must not overwrite a benchmark input")
+
+    if args.cmd == "folder":
+        for path in args.root.iterdir():
+            if path.suffix.lower() in BYTECODE_SUFFIXES:
+                protect(path)
+    else:
+        for name in ("manifest.json", "manifest.partial.jsonl", "remotes.json", "remotes.partial.jsonl", "summary.json"):
+            protect(args.root / name)
+        for rec in _read_manifest(args.root):
+            for key in ("sourceFile", "bytecodeFile"):
+                path = _inside(args.root, rec.get(key))
+                if path is not None:
+                    protect(path)
+    for _, folder in alts:
+        for path in folder.iterdir():
+            if path.suffix.lower() in (".lua", ".luau"):
+                protect(path)
 
 
 def _print_counts(label: str, result: dict) -> None:
@@ -1856,29 +2054,50 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--write-best", type=Path, metavar="OUT_DIR")
     e.add_argument("--merge", action="store_true", help="also patch each best script with better functions")
     f = sub.add_parser("folder")
-    f.add_argument("root", type=Path, help="folder of bytecode files (.bin, .luauc, .bytecode)")
+    f.add_argument("root", type=Path, help=f"folder of bytecode files ({', '.join(BYTECODE_SUFFIXES)})")
     f.add_argument("--alt", action="append", default=[], metavar="NAME=DIR", help="repeat; trust order, most reliable first")
     f.add_argument("--out", type=Path, help="report path (default ROOT/roundtrip-folder.json)")
     f.add_argument("--write-merged", type=Path, metavar="OUT_DIR", help="write the chosen source per file")
     f.add_argument("--no-merge", action="store_true")
     args = ap.parse_args(argv)
 
+    if args.cmd in ("check", "pick", "types"):
+        if args.cmd == "types":
+            inputs = _bytecode_files(args.paths)
+        elif args.cmd == "pick":
+            inputs = [args.bytecode, *args.sources]
+        else:
+            inputs = [args.bytecode, args.source]
+        outputs = [p for p in (args.json, getattr(args, "merge", None)) if p is not None]
+        try:
+            if len(outputs) == 2 and _same_file(*outputs):
+                print("--json and --merge must use different files", file=sys.stderr)
+                return 2
+            if any(_same_file(dst, src) for dst in outputs if dst.exists() for src in inputs):
+                print("output must not overwrite an input file", file=sys.stderr)
+                return 2
+        except (OSError, RuntimeError) as exc:
+            print(f"cannot compare input and output files ({type(exc).__name__})", file=sys.stderr)
+            return 2
+
     if args.cmd == "types":
-        report = type_report(_bytecode_files(args.paths))
+        report = type_report(inputs)
         for key, value in report["totals"].items():
             print(f"{key}: {value}")
         if report["types"]:
             print("types: " + ", ".join(f"{k} {v}" for k, v in list(report["types"].items())[:12]))
         if args.json:
-            args.json.write_text(json.dumps(report, indent=1, ensure_ascii=False), "utf-8")
+            write_output(args.json, json.dumps(report, indent=1, ensure_ascii=False))
         return 0
 
     try:
-        compiler = find_compiler(args.luau_compile)
-    except CompilerMissing as exc:
+        return _run_scoring(args, find_compiler(args.luau_compile))
+    except (CompilerMissing, OutputConflict) as exc:
         print(exc, file=sys.stderr)
         return 2
 
+
+def _run_scoring(args: argparse.Namespace, compiler: Path) -> int:
     if args.cmd in ("check", "pick"):
         try:
             orig = parse(args.bytecode.read_bytes())
@@ -1889,9 +2108,9 @@ def main(argv: list[str] | None = None) -> int:
             result = check_source(orig, compiler, args.source.read_bytes())
             _print_counts("candidate", result)
         else:
-            names = args.names.split(",") if args.names else [s.stem for s in args.sources]
-            if len(names) != len(args.sources):
-                print("--names must name every source", file=sys.stderr)
+            names = [s.strip() for s in args.names.split(",")] if args.names is not None else [s.stem for s in args.sources]
+            if len(names) != len(args.sources) or not all(names) or len(set(names)) != len(names):
+                print("use --names to give each source a unique nonempty name", file=sys.stderr)
                 return 2
             result = pick(
                 orig, compiler, [(n, s.read_bytes()) for n, s in zip(names, args.sources)], merge=bool(args.merge)
@@ -1903,14 +2122,14 @@ def main(argv: list[str] | None = None) -> int:
             if args.merge and merged:
                 source = merged.pop("source")
                 if source is not None:
-                    args.merge.write_bytes(source)
+                    write_output(args.merge, source)
                     print(f"merged: score {merged['score']:.3f}  functions swapped in: {merged['swapped']}")
                 else:
                     print("merged: no function swap raised the score; nothing written")
         if args.json:
             if isinstance(result.get("merged"), dict):
                 result["merged"].pop("source", None)
-            args.json.write_text(json.dumps(result, indent=1, ensure_ascii=False), "utf-8")
+            write_output(args.json, json.dumps(result, indent=1, ensure_ascii=False))
         return 0
 
     alts = []
@@ -1920,21 +2139,29 @@ def main(argv: list[str] | None = None) -> int:
             print(f"--alt {item!r}: expected NAME=EXISTING_DIR", file=sys.stderr)
             return 2
         alts.append((name, Path(folder)))
+    out = args.out or args.root / ("roundtrip-folder.json" if args.cmd == "folder" else "roundtrip.json")
+    try:
+        _alt_names(alts)
+        _guard_report(args, out, alts)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"cannot validate --out ({type(exc).__name__})", file=sys.stderr)
+        return 2
     if args.cmd == "folder":
         if not alts:
             print("folder needs at least one --alt NAME=DIR", file=sys.stderr)
             return 2
         report = score_folder(args.root, compiler, alts, merge=not args.no_merge, out=args.write_merged)
-        out = args.out or args.root / "roundtrip-folder.json"
-        out.write_text(json.dumps(report, indent=1, ensure_ascii=False), "utf-8")
+        write_output(out, json.dumps(report, indent=1, ensure_ascii=False))
         for key, value in report["totals"].items():
             print(f"{key}: {value}")
         return 0
     report, merged = score_export(
         args.root, compiler, alts, progress=lambda n: print(f"  {n} scripts...", file=sys.stderr), merge=args.merge
     )
-    out = args.out or args.root / "roundtrip.json"
-    out.write_text(json.dumps(report, indent=1, ensure_ascii=False), "utf-8")
+    write_output(out, json.dumps(report, indent=1, ensure_ascii=False))
     for key, value in report["totals"].items():
         print(f"{key}: {value}")
     if not report["scripts"] and report["totals"].get("noBytecode"):
