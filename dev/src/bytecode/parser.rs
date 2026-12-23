@@ -35,6 +35,155 @@ pub struct LuauProto {
     pub child_protos: Vec<u32>,
     pub local_names: Vec<String>,
     pub upvalue_names: Vec<String>,
+    /// Source line of each instruction (`lineinfo`, kept at `-g1`, Roblox's default);
+    /// empty when the proto carries no line info.
+    pub lines: Vec<u32>,
+    /// Types from the per-function `typeinfo` block (typed or `--!native` scripts only).
+    pub types: Option<ProtoTypes>,
+}
+
+/// Decoded `typeinfo` block (Compiler/src/BytecodeBuilder.cpp, `writeTypeInfo`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProtoTypes {
+    pub params: Vec<String>,
+    pub upvalues: Vec<String>,
+    pub locals: Vec<TypedLocal>,
+}
+
+/// A typed register live range: `reg` holds `ty` for pcs `start_pc..start_pc + len`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedLocal {
+    pub ty: String,
+    pub reg: u8,
+    pub start_pc: u32,
+    pub len: u32,
+}
+
+impl ProtoTypes {
+    /// True when at least one slot is more specific than `any`.
+    pub fn informative(&self) -> bool {
+        self.params
+            .iter()
+            .chain(&self.upvalues)
+            .chain(self.locals.iter().map(|l| &l.ty))
+            .any(|t| t != "any")
+    }
+}
+
+impl LuauProto {
+    /// Source line of instruction `pc`, when the proto has line info.
+    pub fn line_at(&self, pc: usize) -> Option<u32> {
+        self.lines.get(pc).copied()
+    }
+}
+
+const LBC_TYPE_FUNCTION: u8 = 5;
+const LBC_TYPE_OPTIONAL_BIT: u8 = 0x80;
+const LBC_TYPE_TAGGED_USERDATA_BASE: u8 = 64;
+
+/// `LuauBytecodeType` tag to a Luau type name; bit 7 marks an optional type.
+fn type_name(tag: u8, userdata: &[(u8, String)]) -> String {
+    let base = tag & !LBC_TYPE_OPTIONAL_BIT;
+    let name = match base {
+        0 => "nil".to_owned(),
+        1 => "boolean".to_owned(),
+        2 => "number".to_owned(),
+        3 => "string".to_owned(),
+        4 => "table".to_owned(),
+        5 => "function".to_owned(),
+        6 => "thread".to_owned(),
+        7 => "userdata".to_owned(),
+        8 => "vector".to_owned(),
+        9 => "buffer".to_owned(),
+        10 => "integer".to_owned(),
+        11 => "class".to_owned(),
+        12 => "object".to_owned(),
+        15 => "any".to_owned(),
+        b if (LBC_TYPE_TAGGED_USERDATA_BASE..LBC_TYPE_TAGGED_USERDATA_BASE + 32).contains(&b) => {
+            let idx = b - LBC_TYPE_TAGGED_USERDATA_BASE;
+            userdata
+                .iter()
+                .find(|(i, _)| *i == idx)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| "userdata".to_owned())
+        }
+        other => format!("t{other}"),
+    };
+    if tag & LBC_TYPE_OPTIONAL_BIT != 0 {
+        format!("{name}?")
+    } else {
+        name
+    }
+}
+
+/// Decode one typeinfo blob. `None` when it is empty or malformed: types are a hint,
+/// so a bad block never fails the proto.
+fn parse_typeinfo(blob: &[u8], types_version: u8, userdata: &[(u8, String)]) -> Option<ProtoTypes> {
+    if blob.is_empty() {
+        return None;
+    }
+    let mut info = ProtoTypes::default();
+    let sig: &[u8];
+    if types_version == 1 {
+        sig = blob;
+    } else {
+        let mut r = Reader::new(blob);
+        let size_func = r.read_varint().ok()? as usize;
+        let size_ups = r.read_varint().ok()? as usize;
+        let size_locals = r.read_varint().ok()? as usize;
+        sig = r.read_bytes(size_func).ok()?;
+        info.upvalues = r
+            .read_bytes(size_ups)
+            .ok()?
+            .iter()
+            .map(|&t| type_name(t, userdata))
+            .collect();
+        for _ in 0..size_locals.min(65536) {
+            let ty = type_name(r.read_u8().ok()?, userdata);
+            let reg = r.read_u8().ok()?;
+            let start_pc = r.read_varint().ok()?;
+            let len = r.read_varint().ok()?;
+            info.locals.push(TypedLocal {
+                ty,
+                reg,
+                start_pc,
+                len,
+            });
+        }
+    }
+    if sig.len() >= 2 && sig[0] == LBC_TYPE_FUNCTION {
+        let n = (sig[1] as usize).min(sig.len() - 2);
+        info.params = sig[2..2 + n]
+            .iter()
+            .map(|&t| type_name(t, userdata))
+            .collect();
+    }
+    Some(info)
+}
+
+/// Decode `lineinfo` (lvmload.cpp): per-instruction u8 deltas that wrap, plus one i32
+/// absolute line per `2^linegaplog2` instructions; line(pc) = abs[pc >> gap] + delta[pc].
+fn decode_lineinfo(deltas: &[u8], abs: &[u8], linegaplog2: usize) -> Vec<u32> {
+    let mut offsets = Vec::with_capacity(deltas.len());
+    let mut last = 0u8;
+    for &d in deltas {
+        last = last.wrapping_add(d);
+        offsets.push(last);
+    }
+    let mut abs_lines = Vec::with_capacity(abs.len() / 4);
+    let mut line = 0i32;
+    for word in abs.chunks_exact(4) {
+        line = line.wrapping_add(i32::from_le_bytes(word.try_into().unwrap()));
+        abs_lines.push(line);
+    }
+    offsets
+        .iter()
+        .enumerate()
+        .map(|(pc, &off)| {
+            let base = abs_lines.get(pc >> linegaplog2).copied().unwrap_or(0);
+            base.wrapping_add(off as i32).max(0) as u32
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +191,8 @@ pub struct LuauChunk {
     pub version: u8,
     pub types_version: u8,
     pub strings: Vec<String>,
+    /// Tagged userdata names from the header (types_version 3), e.g. a host's `Vector3`.
+    pub userdata_types: Vec<(u8, String)>,
     pub protos: Vec<LuauProto>,
     pub main_proto: u32,
 }
@@ -135,6 +286,7 @@ fn parse_single_proto(
     version: u8,
     types_version: u8,
     strings: &[String],
+    userdata: &[(u8, String)],
     r: &mut Reader<'_>,
 ) -> Result<LuauProto, String> {
     let max_stack = r.read_u8()?;
@@ -143,9 +295,10 @@ fn parse_single_proto(
     let is_vararg = r.read_u8()?;
     let flags = if version >= 4 { r.read_u8()? } else { 0 };
 
+    let mut types = None;
     if version >= 4 && (1..=3).contains(&types_version) {
         let type_size = r.read_varint()? as usize;
-        let _ = r.read_bytes(type_size)?;
+        types = parse_typeinfo(r.read_bytes(type_size)?, types_version, userdata);
     }
 
     let size_code = r.read_varint()? as usize;
@@ -284,16 +437,18 @@ fn parse_single_proto(
     let debug_name_idx = r.read_varint()?;
     let debug_name = resolve_string(strings, debug_name_idx);
 
+    let mut lines = Vec::new();
     let has_lineinfo = r.read_u8()?;
     if has_lineinfo != 0 {
-        let linegaplog2 = r.read_u8()? as usize;
+        let linegaplog2 = (r.read_u8()? as usize).min(24);
         let intervals = if size_code == 0 {
             0
         } else {
-            ((size_code - 1) >> linegaplog2.min(24)) + 1
+            ((size_code - 1) >> linegaplog2) + 1
         };
-        let _ = r.read_bytes(size_code)?;
-        let _ = r.read_bytes(intervals * 4)?;
+        let deltas = r.read_bytes(size_code)?;
+        let abs = r.read_bytes(intervals * 4)?;
+        lines = decode_lineinfo(deltas, abs, linegaplog2);
     }
 
     let mut local_names = Vec::new();
@@ -360,6 +515,8 @@ fn parse_single_proto(
         child_protos,
         local_names,
         upvalue_names,
+        lines,
+        types,
     })
 }
 
@@ -378,6 +535,8 @@ fn empty_proto(index: usize) -> LuauProto {
         child_protos: Vec::new(),
         local_names: Vec::new(),
         upvalue_names: Vec::new(),
+        lines: Vec::new(),
+        types: None,
     }
 }
 
@@ -399,13 +558,17 @@ pub fn parse_chunk(data: &[u8]) -> Result<LuauChunk, String> {
         let bytes = r.read_bytes(slen)?;
         strings.push(String::from_utf8_lossy(bytes).into_owned());
     }
+    let mut userdata_types = Vec::new();
     if types_version == 3 {
         while r.remaining() > 0 {
             let idx = r.read_u8()?;
             if idx == 0 {
                 break;
             }
-            let _name_ref = r.read_varint()?;
+            let name_ref = r.read_varint()?;
+            if let Some(name) = resolve_string(&strings, name_ref) {
+                userdata_types.push((idx - 1, name));
+            }
         }
     }
 
@@ -423,11 +586,25 @@ pub fn parse_chunk(data: &[u8]) -> Result<LuauChunk, String> {
             let mut pr = Reader::new(slice);
             // A proto that fails to parse keeps its slot as an empty placeholder, so
             // closure constants, child proto ids and main_proto still index the right proto.
-            let proto = parse_single_proto(idx, version, types_version, &strings, &mut pr)
-                .unwrap_or_else(|_| empty_proto(idx));
+            let proto = parse_single_proto(
+                idx,
+                version,
+                types_version,
+                &strings,
+                &userdata_types,
+                &mut pr,
+            )
+            .unwrap_or_else(|_| empty_proto(idx));
             protos.push(proto);
         } else {
-            let proto = parse_single_proto(idx, version, types_version, &strings, &mut r)?;
+            let proto = parse_single_proto(
+                idx,
+                version,
+                types_version,
+                &strings,
+                &userdata_types,
+                &mut r,
+            )?;
             protos.push(proto);
         }
     }
@@ -440,6 +617,7 @@ pub fn parse_chunk(data: &[u8]) -> Result<LuauChunk, String> {
         version,
         types_version,
         strings,
+        userdata_types,
         protos,
         main_proto,
     })
@@ -644,6 +822,87 @@ mod tests {
         assert!(chunk.protos[1].instructions.is_empty());
         assert!(chunk.protos[1].constants.is_empty());
         assert!(matches!(chunk.protos[2].constants[0], LuauConst::Number(n) if n == 3.0));
+    }
+
+    fn fixture(rel: &str) -> LuauChunk {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(rel);
+        parse_chunk(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn distinct_lines(p: &LuauProto) -> Vec<u32> {
+        let mut lines = p.lines.clone();
+        lines.dedup();
+        lines
+    }
+
+    #[test]
+    fn lineinfo_maps_instructions_to_source_lines() {
+        // bytecode-names/sample.luau at -g1: `clamp` spans lines 5-12, body on 6-11.
+        let chunk = fixture("bytecode-names/sample-g1.bin");
+        let clamp = chunk
+            .protos
+            .iter()
+            .find(|p| p.debug_name.as_deref() == Some("clamp"))
+            .unwrap();
+        assert_eq!(clamp.lines.len(), clamp.instructions.len());
+        assert_eq!(distinct_lines(clamp), [6, 7, 8, 9, 11]);
+        let add = chunk
+            .protos
+            .iter()
+            .find(|p| p.debug_name.as_deref() == Some("add"))
+            .unwrap();
+        assert_eq!(distinct_lines(add), [20, 21, 22, 23]);
+        assert!(chunk.protos.iter().all(|p| !p.lines.is_empty()));
+        // -g0 strips line info.
+        let g0 = fixture("bytecode-names/sample-g0.bin");
+        assert!(g0.protos.iter().all(|p| p.lines.is_empty()));
+    }
+
+    #[test]
+    fn lineinfo_deltas_wrap_and_add_to_interval_base() {
+        let abs = [10i32.to_le_bytes(), 290i32.to_le_bytes()].concat();
+        // gap 1: pcs 0-1 use base 10, pcs 2-3 use base 10+290=300; the offsets run on
+        // across intervals as one u8 sum, so 3+250 = 253.
+        let lines = decode_lineinfo(&[0, 3, 0, 250], &abs, 1);
+        assert_eq!(lines, [10, 13, 303, 553]);
+        // u8 wrap: 200+100 = 44.
+        let wrap = decode_lineinfo(&[0, 200, 100], &10i32.to_le_bytes(), 24);
+        assert_eq!(wrap, [10, 210, 54]);
+    }
+
+    #[test]
+    fn typeinfo_decodes_params_and_typed_locals() {
+        // roundtrip/typed.luau at -t1: `local function add(a: number, b: number)` with
+        // `local s: number`; `greet(p: Player?, msg: string)`.
+        let chunk = fixture("roundtrip/typed.bin");
+        let add = &chunk.protos[0];
+        assert_eq!(add.debug_name.as_deref(), Some("add"));
+        let t = add.types.as_ref().unwrap();
+        assert_eq!(t.params, ["number", "number"]);
+        assert_eq!(t.locals.len(), 1);
+        assert_eq!((t.locals[0].ty.as_str(), t.locals[0].reg), ("number", 2));
+        let greet = chunk.protos[1].types.as_ref().unwrap();
+        assert_eq!(greet.params, ["userdata?", "string"]);
+        // Untyped compile: no typeinfo block.
+        let plain = fixture("bytecode-names/sample-g1.bin");
+        assert!(plain.protos.iter().all(|p| p.types.is_none()));
+    }
+
+    #[test]
+    fn userdata_type_names_come_from_the_header() {
+        assert_eq!(
+            type_name(64 | 0x80, &[(0, "Vector3".to_owned())]),
+            "Vector3?"
+        );
+        assert_eq!(type_name(65, &[(0, "Vector3".to_owned())]), "userdata");
+        assert_eq!(type_name(2, &[]), "number");
+    }
+
+    #[test]
+    fn malformed_typeinfo_is_ignored_not_fatal() {
+        assert_eq!(parse_typeinfo(&[9, 0, 0], 3, &[]), None);
     }
 
     #[test]

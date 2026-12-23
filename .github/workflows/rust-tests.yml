@@ -1,0 +1,64 @@
+name: Rust tests
+
+# Runs the Rust gates of Release.ps1 (fmt, clippy, tests) on the runner, since the cloud
+# sessions cannot reach crates.io. Windows, like the release: process.rs is Windows-only.
+on:
+  push:
+    branches: [master]
+    paths:
+      - "dev/src/**"
+      - "dev/tests/**"
+      - "dev/vendor/**"
+      - "dev/Cargo.toml"
+      - "dev/Cargo.lock"
+      - ".github/workflows/rust-tests.yml"
+  pull_request:
+    paths:
+      - "dev/src/**"
+      - "dev/tests/**"
+      - "dev/vendor/**"
+      - "dev/Cargo.toml"
+      - "dev/Cargo.lock"
+      - ".github/workflows/rust-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: dev
+    steps:
+      - name: Keep committed line endings
+        working-directory: .
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          cargo --version
+
+      - name: format-rust
+        run: cargo fmt --package rbxl-script-extractor --check
+
+      - name: rust-tests
+        if: ${{ !cancelled() }}
+        run: cargo test --all-targets --locked
+
+      - name: clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --all-targets --locked -- -D warnings
