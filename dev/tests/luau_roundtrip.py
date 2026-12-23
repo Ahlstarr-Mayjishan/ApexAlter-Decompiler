@@ -9,6 +9,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import hashlib
 import shutil
 import struct
 import sys
@@ -469,6 +470,99 @@ class ExportFolder(unittest.TestCase):
         rt.compile_source = self._real
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_regress_pairs_only_identical_inputs_and_keeps_failures(self):
+        bc = self.export / "bytecode"
+        for name in ("lost", "changed", "failed", "private_case"):
+            (bc / f"{name}.bin").write_bytes((FIX / "sample.bin").read_bytes())
+            (self.alt / f"{name}.luau").write_bytes((FIX / "sample.luau").read_bytes())
+        def run():
+            return rt.score_folder(bc, Path("stub"), [("alt", self.alt)])
+        before = run()
+        (self.alt / "lost.luau").unlink()
+        (self.alt / "failed.luau").write_bytes(b"broken")
+        (bc / "changed.bin").write_bytes((FIX / "sample-inverted.bin").read_bytes())
+        (self.alt / "private_case.luau").write_bytes((FIX / "sample-inverted.luau").read_bytes())
+        after = run()
+        result = rt.regression_report(before, after)
+        self.assertEqual(result["counts"], {"changedInput": 1, "lost": 2, "regressed": 1, "unchanged": 1})
+        self.assertEqual(result["paired"], 2)
+        self.assertEqual(result["exactLost"], 3)
+        self.assertNotIn("private_case", json.dumps(result))
+        self.assertEqual(rt.regression_report(after, before)["counts"]["recovered"], 2)
+        files = [self.tmp / f"{i}.json" for i in range(2)]
+        for path, report in zip(files, (before, after)):
+            path.write_text(json.dumps(report), "utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(rt.main(["regress", *map(str, files)]), 1)
+        self.assertEqual(json.loads(buf.getvalue()), result)
+
+    def test_regress_accounts_for_functions_when_script_loses_all_output(self):
+        identity = {"id": "a" * 64, "input": "b" * 64}
+        before = {"cases": [dict(identity, status="scored", score=0.7, functionScores=[1, None, 0.0, 0.8])]}
+        for status in ("noCandidate", "noWinner", "unreadableBytecode"):
+            after = {"cases": [dict(identity, status=status)]}
+            lost = rt.regression_report(before, after)
+            self.assertEqual(lost["paired"], 0)
+            self.assertEqual(lost["counts"], {"lost": 1})
+            fn = lost["functions"]
+            self.assertEqual((fn["compared"], fn["missingBoth"]), (3, 0))
+            self.assertEqual((fn["regressed"], fn["newlyMissing"], fn["exactLost"]), (3, 3, 1))
+            self.assertEqual([ex["index"] for ex in fn["examples"]], [0, 2, 3])
+            self.assertTrue(all(ex["afterScore"] is None for ex in fn["examples"]))
+            self.assertEqual(rt.regression_report(after, before)["functions"]["recovered"], 3)
+            after["cases"][0]["input"] = "c" * 64
+            self.assertEqual(rt.regression_report(before, after)["functions"]["regressed"], 0)
+
+    def test_regress_cli_checks_coverage_and_hidden_regressions(self):
+        def case(i, score):
+            return {"id": f"{i:064x}", "input": "a" * 64, "status": "scored", "score": score, "functionScores": [score]}
+        before = [case(1, 1), case(2, 0)]
+        after = [case(2, 1), case(1, 0.9)]
+        old, new = self.tmp / "old.json", self.tmp / "new.json"
+        old.write_text(json.dumps({"cases": before}), "utf-8")
+        for rows, expected in ((after, 1), (before[::-1], 0), (before[:1], 2),
+                               ([*before, case(3, 1)], 0), ([*before, case(1, 1)], 2),
+                               ([case(1, float("nan"))], 2)):
+            new.write_text(json.dumps({"cases": rows}), "utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(rt.main(["regress", str(old), str(new)]), expected)
+            if expected == 1:
+                diff = json.loads(stdout.getvalue())
+                self.assertGreater(diff["pairedMeanDelta"], 0)
+                self.assertEqual(diff["exactLost"], 1)
+
+    def test_regress_cli_rejects_ambiguous_or_excessively_nested_reports(self):
+        row = {"id": "1" * 64, "input": "2" * 64, "status": "scored", "score": 1, "functionScores": [1]}
+        valid = json.dumps({"cases": [row]})
+        old, new = self.tmp / "old.json", self.tmp / "new.json"
+        old.write_text(valid, "utf-8")
+        for bad in (valid.replace('"functionScores":', '"functionScores": [0], "functionScores":'),
+                    '{"cases": [],' + valid[1:], "[" * 5000 + "]" * 5000):
+            new.write_text(bad, "utf-8")
+            with self.subTest(size=len(bad)), contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(rt.main(["regress", str(old), str(new)]), 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertNotIn(row["input"], stderr.getvalue())
+
+    def test_regress_missing_prototypes_and_example_budget(self):
+        def report(scores):
+            return {"cases": [{"id": "1" * 64, "input": "2" * 64, "status": "scored",
+                               "score": 0.5, "functionScores": scores}]}
+        before = report([None, None, 0.0] + [1.0] * 42)
+        after = report([None, 0.0, None] + [0.5] * 42)
+        fn = rt.regression_report(before, after)["functions"]
+        self.assertEqual((fn["newlyMissing"], fn["recovered"], fn["missingBoth"]), (1, 1, 1))
+        self.assertEqual((fn["regressed"], fn["exactLost"], len(fn["examples"])), (43, 42, 40))
+        for scores in ([0], [], None, [True] * 45, [float("nan")] * 45):
+            with self.assertRaises(ValueError):
+                rt.regression_report(before, report(scores))
+
+    def test_regress_rejects_legacy_or_empty_reports(self):
+        for bad in ({}, {"cases": []}, {"cases": [{"id": "invalid"}]}):
+            with self.assertRaises(ValueError):
+                rt.regression_report(bad, bad)
+
     def test_alt_wins_and_best_folder_points_to_it(self):
         before = sorted((p.relative_to(self.export), p.read_bytes()) for p in self.export.rglob("*") if p.is_file())
         report, _ = rt.score_export(self.export, Path("stub"), [("tovek", self.alt)])
@@ -486,6 +580,143 @@ class ExportFolder(unittest.TestCase):
         self.assertTrue((out / "bytecode" / "abc.bin").is_file())
         after = sorted((p.relative_to(self.export), p.read_bytes()) for p in self.export.rglob("*") if p.is_file())
         self.assertEqual(before, after, "the input export must not change")
+
+    def test_best_preserves_same_path_and_unscored_records(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        records = [{**rec, "index": 1}, {**rec, "index": 2, "bytecodeFile": None},
+                   {**rec, "index": 3, "robloxPath": None, "pathSegments": ["Folder", "A"]},
+                   {**rec, "index": 4, "robloxPath": None, "pathSegments": ["Folder", "B"], "bytecodeFile": None}]
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), "utf-8")
+        alts = [("tovek", self.alt)]
+        report, merged = rt.score_export(self.export, Path("stub"), alts)
+        self.assertEqual(report["totals"]["scored"], 2)
+        out = self.tmp / "best"
+        self.assertEqual(rt.write_best(self.export, report, alts, out, merged), 2)
+        rows = rt._read_manifest(out)
+        self.assertEqual([r["decompiler"] for r in rows], ["tovek", "potassium"] * 2)
+        self.assertEqual(rows[1::2], records[1::2])
+
+    def test_shared_bytecode_stem_keeps_separate_merged_bodies(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        path.write_text("".join(json.dumps({**rec, "index": n}) + "\n" for n in (1, 2)), "utf-8")
+        report, _ = rt.score_export(self.export, Path("stub"), [])
+        for entry in report["scripts"]:
+            entry["merged"] = {"base": "primary", "swapped": {"alt": 1}}
+        out = self.tmp / "best"
+        merged = {0: b"return 1", 1: b"return 2"}
+        for entry in report["scripts"]:
+            entry["scoredContent"]["merged"] = hashlib.sha256(merged[entry["manifestIndex"]]).hexdigest()
+        self.assertEqual(rt.write_best(self.export, report, [], out, merged), 2)
+        rows = rt._read_manifest(out)
+        self.assertEqual([(out / r["sourceFile"]).read_bytes() for r in rows], list(merged.values()))
+        path.write_text(json.dumps(rec) + "\n", "utf-8")
+        with self.assertRaisesRegex(ValueError, "Manifest changed"):
+            rt.write_best(self.export, report, [], self.tmp / "stale", merged)
+        self.assertFalse((self.tmp / "stale").exists())
+
+    def test_write_best_rejects_content_drift_before_creating_output(self):
+        alts = [("tovek", self.alt)]
+        report, merged = rt.score_export(self.export, Path("stub"), alts)
+        for i, path in enumerate((self.export / "bytecode/abc.bin", self.export / "sources/abc.luau",
+                                  self.alt / "abc.luau")):
+            original = path.read_bytes()
+            path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            out = self.tmp / f"changed-{i}"
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, "content changed"):
+                rt.write_best(self.export, report, alts, out, merged)
+            path.write_bytes(original)
+        self.assertFalse(any(self.tmp.glob("changed-*")))
+        with self.assertRaisesRegex(ValueError, "content changed"):
+            rt.write_best(self.export, report, alts, self.tmp / "injected", {0: b"return 3"})
+        self.assertEqual(rt.write_best(self.export, report, alts, self.tmp / "clean", merged), 1)
+
+    def test_write_best_rejects_changes_during_copy(self):
+        from unittest.mock import patch
+        alts = [("tovek", self.alt)]
+        report, merged = rt.score_export(self.export, Path("stub"), alts)
+        copy = shutil.copy2
+        for i, target in enumerate((self.export / "bytecode/abc.bin", self.export / "sources/abc.luau",
+                                    self.alt / "abc.luau")):
+            original = target.read_bytes()
+            out = self.tmp / f"race-{i}"
+            if i == 1:
+                out.mkdir()
+            def change_after_preflight(src, dst):
+                if Path(src).name == "manifest.json":
+                    target.write_bytes(b"changed")
+                return copy(src, dst)
+            with self.subTest(i=i), patch.object(rt.shutil, "copy2", change_after_preflight):
+                with self.assertRaisesRegex(ValueError, "content changed"):
+                    rt.write_best(self.export, report, alts, out, merged)
+                self.assertFalse(out.exists() and any(out.iterdir()))
+            target.write_bytes(original)
+        self.assertFalse(list(self.tmp.glob(".roundtrip-stage-*")))
+        self.assertEqual(rt.write_best(self.export, report, alts, out, merged), 1)
+
+    def test_write_best_rejects_identity_drift_and_duplicate_positions(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = {**rt._read_manifest(self.export)[0], "liveId": 7, "rev": 2, "index": 1, "pathSegments": ["A"]}
+        path.write_text(json.dumps(rec), "utf-8")
+        report, _ = rt.score_export(self.export, Path("stub"), [])
+        out = self.tmp / "stale"
+        for field, value in (("rev", 3), ("liveId", 8), ("index", 2), ("pathSegments", ["B"])):
+            path.write_text(json.dumps({**rec, field: value}), "utf-8")
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                rt.write_best(self.export, report, [], out)
+        path.write_text(json.dumps(rec), "utf-8")
+        for pos in (0, False, None, "0"):
+            extra = {**report["scripts"][0], "manifestIndex": pos}
+            with self.subTest(pos=pos), self.assertRaises(ValueError):
+                rt.write_best(self.export, {"scripts": [*report["scripts"], extra]}, [], out)
+        self.assertFalse(out.exists())
+
+    def test_bad_identity_fields_do_not_replace_valid_siblings(self):
+        path = self.export / "manifest.partial.jsonl"
+        rows = [{"liveId": 1, "rev": 3}, {"liveId": True}, {"liveId": 1, "rev": "4"},
+                {"liveId": []}, {"index": {}}, {"pathSegments": [{"name": "A"}]},
+                {"robloxPath": []}, {"index": 1}, {"index": True}]
+        path.write_text("\n".join(map(json.dumps, rows)), "utf-8")
+        self.assertEqual(rt._read_manifest(self.export), rows)
+
+    def test_indexed_merge_reserves_existing_unscored_source(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec, other = rt._read_manifest(self.export)
+        other["sourceFile"] = "sources/roundtrip-merged/0-abc.luau"
+        reserved = self.export / other["sourceFile"]
+        reserved.parent.mkdir()
+        reserved.write_bytes(b"return 42")
+        path.write_text("\n".join(map(json.dumps, [rec, other])), "utf-8")
+        report, _ = rt.score_export(self.export, Path("stub"), [])
+        report["scripts"][0]["merged"] = {"base": "primary", "swapped": {"alt": 1}}
+        out = self.tmp / "best"
+        report["scripts"][0]["scoredContent"]["merged"] = hashlib.sha256(b"return 2").hexdigest()
+        self.assertEqual(rt.write_best(self.export, report, [], out, {0: b"return 2"}), 1)
+        first, second = rt._read_manifest(out)
+        self.assertEqual((out / first["sourceFile"]).read_bytes(), b"return 2")
+        self.assertEqual((out / second["sourceFile"]).read_bytes(), b"return 42")
+
+    def test_manifest_live_revisions_and_legacy_resume(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        latest = {**rec, "liveId": 1, "rev": 2}
+        other = {**rec, "liveId": 2, "rev": 1}
+        records = [latest, other, {**latest, "rev": 1, "robloxPath": "Old"}, rec, {**rec, "status": "failed"}]
+        path.write_text("null\n[]\n" + "".join(json.dumps(r) + "\n" for r in records), "utf-8")
+        self.assertEqual(rt._read_manifest(self.export), [latest, other, records[-1]])
+
+    def test_failed_alternative_never_promoted(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        rec.update(sourceFile=None, status="failed")
+        path.write_text(json.dumps(rec) + "\n", "utf-8")
+        (self.alt / "abc.luau").write_bytes(b"invalid")
+        alts = [("tovek", self.alt)]
+        report, _ = rt.score_export(self.export, Path("stub"), alts)
+        out = self.tmp / "best"
+        self.assertEqual(rt.write_best(self.export, report, alts, out), 0)
+        self.assertEqual(rt._read_manifest(out), [rec])
 
     def test_compile_error_scores_zero(self):
         (self.export / "sources" / "abc.luau").write_text("local x = ", "utf-8")
@@ -683,6 +914,28 @@ class Ensemble(unittest.TestCase):
         self.assertIsNone(res["merged"]["source"])
         self.assertEqual(res["merged"]["score"], res["bestScore"])
 
+    def test_regress_detects_function_loss_under_unchanged_script_score(self):
+        bc = self.tmp / "bc"
+        bc.mkdir()
+        (bc / "private.bin").write_bytes((FIX / "sample.bin").read_bytes())
+        reports = []
+        for i, body in enumerate((self.swapped, self.inverted)):
+            (self.tmp / "private.luau").write_bytes(body)
+            reports.append(rt.score_folder(bc, Path("stub"), [("single", self.tmp)]))
+        self.assertEqual(reports[0]["cases"][0]["score"], reports[1]["cases"][0]["score"])
+        diff = rt.regression_report(*reports)
+        self.assertEqual(diff["counts"], {"unchanged": 1})
+        self.assertEqual(diff["functions"]["regressed"], 1)
+        self.assertEqual(diff["functions"]["improved"], 1)
+        self.assertEqual(diff["functions"]["exactLost"], 1)
+        self.assertEqual(diff["functions"]["examples"][0]["index"], 1)
+        self.assertNotIn("private", json.dumps(diff))
+        files = [self.tmp / f"{i}.json" for i in range(2)]
+        for path, report in zip(files, reports):
+            path.write_text(json.dumps(report), "utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rt.main(["regress", *map(str, files)]), 1)
+
     def test_folder_mode_counts_wins_and_writes_merged_sources(self):
         bc = self.tmp / "bc"
         bc.mkdir()
@@ -701,6 +954,10 @@ class Ensemble(unittest.TestCase):
             rt.find_compiler = real_find
         self.assertEqual(code, 0)
         totals = json.loads((bc / "roundtrip-folder.json").read_text("utf-8"))["totals"]
+        report = json.loads((bc / "roundtrip-folder.json").read_text("utf-8"))
+        self.assertEqual(report["cases"][0]["score"], 1.0)
+        self.assertEqual(report["cases"][0]["functionScores"], [1.0] * 4)
+        self.assertLess(report["scripts"][0]["bestScore"], 1.0)
         self.assertEqual(totals["fn:total"], 4)
         self.assertEqual(totals["fn:onlyExact:a"], 1)
         self.assertEqual(totals["fn:onlyExact:b"], 1)
