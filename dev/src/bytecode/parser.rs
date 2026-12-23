@@ -172,8 +172,8 @@ fn decode_lineinfo(deltas: &[u8], abs: &[u8], linegaplog2: usize) -> Vec<u32> {
     }
     let mut abs_lines = Vec::with_capacity(abs.len() / 4);
     let mut line = 0i32;
-    for word in abs.chunks_exact(4) {
-        line = line.wrapping_add(i32::from_le_bytes(word.try_into().unwrap()));
+    for word in abs.as_chunks::<4>().0 {
+        line = line.wrapping_add(i32::from_le_bytes(*word));
         abs_lines.push(line);
     }
     offsets
