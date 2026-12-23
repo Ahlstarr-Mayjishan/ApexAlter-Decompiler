@@ -1,0 +1,22 @@
+[
+  {"name": "astra", "exe": "astra/astra", "args": ["{in}", "-o", "{out}"], "output": "file",
+   "note": "taze292/astra-decompiler, C++20"},
+  {"name": "fission", "exe": "fission/Fission.Batch", "args": ["--kind", "bytecode", "--no-ir", "{in}"],
+   "output": "fission-jsonl", "note": "SecondNewtonLaw/Fission, C++23 (MIT)"},
+  {"name": "tovek", "exe": "tovek/luau-lifter", "args": ["{in}"], "output": "stdout",
+   "note": "Kiet1308/Tovek, Rust, medal fork (MIT)"},
+  {"name": "medal", "exe": "medal/luau-lifter", "args": ["{in}"], "output": "stdout",
+   "note": "shrimp-nz/medal, Rust, archived (MIT)"},
+  {"name": "pumbaa", "exe": "pumbaa/luau-decompiler", "args": ["{in}", "-o", "{out}"], "output": "file",
+   "env": {"LUAU_V10PLUS_RAW": ""}, "note": "PumbaaDev/luau-decompiler, Rust (MIT)"},
+  {"name": "jte", "exe": "jte/cli", "args": ["{in}", "{out}", "--decompile"], "output": "file",
+   "note": "jte/lua-decompiler, Rust (MIT/Apache-2.0)"},
+  {"name": "mallow", "exe": "mallow/mallow", "args": ["decompile", "--input-kind", "bytecode", "{in}"],
+   "output": "stdout", "note": "ssobkowski/mallow, Rust (AGPL-3.0)"},
+  {"name": "unluac", "exe": "unluac/unluac-cli", "args": ["{in}", "-D", "luau", "-o", "{out}"], "output": "file",
+   "ok_codes": [0, 2], "note": "x3zvawq/unluac-rs, Rust (MIT); exit 2 = some functions failed"},
+  {"name": "unluau", "exe": "unluau/Unluau.CLI", "args": ["{in}", "-o", "{out}"], "output": "file",
+   "note": "bananasov/unluau, C# .NET (Apache-2.0)"},
+  {"name": "deluau", "exe": "deluau/Unluau.CLI", "args": ["{in}", "-o", "{out}"], "output": "file",
+   "note": "DanielBenGD/Deluau = old atrexus/unluau, C# .NET (Apache-2.0)"}
+]

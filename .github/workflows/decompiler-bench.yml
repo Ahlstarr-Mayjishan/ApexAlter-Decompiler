@@ -1,0 +1,233 @@
+# Compare open-source Luau decompilers on the same ground-truth corpus.
+#
+# Builds every candidate (C++, Rust, C#) for Linux and Windows from pinned
+# commits, scores the Linux builds with dev/bench/decompiler_bench.py, checks
+# that the Windows builds run, and uploads:
+#   bench-results            scores (JSON + Markdown)
+#   decompiler-bench-windows ready-to-run Windows folder for dump mode on a PC
+#
+# Separate from the Python CI workflow on purpose. Nothing here touches the
+# exporter; it only reads dev/bench/.
+name: Decompiler bench
+
+on:
+  push:
+    branches: [claude/decompiler-bench]
+    paths:
+      - "dev/bench/**"
+      - ".github/workflows/decompiler-bench.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: decompiler-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build ${{ matrix.tool }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os == 'linux' && 'ubuntu-24.04' || 'windows-2022' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows]
+        tool: [luau, luau-old, astra, fission, tovek, medal, pumbaa, jte, mallow, unluac, unluau, deluau]
+        include:
+          - { tool: tovek, rust: nightly-2026-06-15, rust_extra: "--component rust-src --target wasm32-unknown-unknown" }
+          - { tool: medal, rust: nightly-2025-03-01 }
+          - { tool: pumbaa, rust: stable }
+          - { tool: jte, rust: stable }
+          - { tool: mallow, rust: stable }
+          - { tool: unluac, rust: stable }
+          - { tool: unluau, dotnet: true }
+          - { tool: deluau, dotnet: true }
+          - { tool: fission, fission: true }
+        exclude:
+          - { os: windows, tool: luau-old }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        if: matrix.rust
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal ${{ matrix.rust_extra }}
+          rustup run ${{ matrix.rust }} rustc --version
+
+      - name: .NET SDK
+        if: matrix.dotnet
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: CMake 3.31 (Fission needs it)
+        if: matrix.fission
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: "3.31.6"
+
+      - name: Ninja (Linux, Fission)
+        if: matrix.fission && matrix.os == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: MSVC environment (Windows, Fission)
+        if: matrix.fission && matrix.os == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build
+        run: bash dev/bench/ci/build_tool.sh "${{ matrix.tool }}" "$RUNNER_TEMP/src" "$RUNNER_TEMP/bin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.os }}-${{ matrix.tool }}
+          path: ${{ runner.temp }}/bin
+          retention-days: 14
+
+  score:
+    name: score ${{ matrix.tool }}
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [astra, fission, tovek, medal, pumbaa, jte, mallow, unluac, unluau, deluau]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-linux-*
+          path: bin
+          merge-multiple: true
+
+      - name: Conformance tests from Luau 0.750
+        run: |
+          chmod -R +x bin
+          git init -q luau-src
+          git -C luau-src remote add origin https://github.com/luau-lang/luau.git
+          git -C luau-src fetch -q --depth 1 origin d87dca357ec377579c12e68651356f7d08fbedfb
+          git -C luau-src checkout -q FETCH_HEAD
+          python -I dev/bench/prepare_conformance.py luau-src conformance --luau bin/luau/luau
+
+      - name: Score
+        env:
+          TOOL: ${{ matrix.tool }}
+        run: |
+          mkdir -p results
+          if [[ ! -d "bin/$TOOL" ]]; then echo "no build for $TOOL"; exit 0; fi
+          old=()
+          if [[ -x bin/luau-old/luau-compile ]]; then
+            old=(--luau-compile-old bin/luau-old/luau-compile --old-label v6)
+          fi
+          python -I dev/bench/decompiler_bench.py corpus --bin bin --only "$TOOL" \
+            --luau bin/luau/luau --luau-compile bin/luau/luau-compile "${old[@]}" \
+            --corpus dev/bench/corpus --corpus conformance \
+            --timeout 10 --run-timeout 5 --jobs 4 \
+            --json "results/$TOOL.json" --md "results/$TOOL.md"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: score-${{ matrix.tool }}
+          path: results
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    name: report
+    needs: score
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: score-*
+          path: scores
+          merge-multiple: true
+
+      - name: Merge
+        shell: bash
+        run: |
+          mkdir -p results
+          python -I dev/bench/decompiler_bench.py merge scores/*.json \
+            --json results/corpus.json --md results/corpus.md
+          cat results/corpus.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: results
+          retention-days: 30
+
+  windows-pack:
+    name: pack + check (windows)
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-windows-*
+          path: pack/bin
+          merge-multiple: true
+
+      - name: Pack
+        run: |
+          mkdir -p pack/scripts
+          cp dev/bench/*.py dev/bench/decompilers.json pack/scripts/
+          cp dev/bench/HUONG-DAN.md pack/
+          ls pack/bin
+
+      - name: Check that the Windows builds run (dump mode on corpus bytecode)
+        run: |
+          mkdir -p smoke
+          for f in dev/bench/corpus/*.luau; do
+            pack/bin/luau/luau-compile.exe --binary -O1 -g1 "$f" > "smoke/$(basename "$f" .luau).bin"
+          done
+          python -I pack/scripts/decompiler_bench.py dump --bin pack/bin \
+            --luau-compile pack/bin/luau/luau-compile.exe smoke --md smoke.md
+          cat smoke.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: decompiler-bench-windows
+          path: pack
+          retention-days: 30
