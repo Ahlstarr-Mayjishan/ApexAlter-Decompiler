@@ -68,6 +68,17 @@ pub struct ProtoSummary {
     pub upvalue_names: Vec<String>,
     pub imports: Vec<String>,
     pub notable_strings: Vec<String>,
+    /// First and last source line of the function's code (lineinfo); absent without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<[u32; 2]>,
+    /// Parameter, upvalue and typed-local types from typeinfo (typed or `--!native` only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub param_types: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub upvalue_types: Vec<String>,
+    /// `r<reg>: <type> @<startpc>+<len>` for each typed register range.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_types: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,6 +111,10 @@ pub struct BytecodeReport {
     pub table_schemas: BTreeMap<String, usize>,
     pub reconstructed_links: Vec<String>,
     pub obfuscation: ObfuscationSignals,
+    /// Protos whose code maps to source lines, and protos with a typeinfo block that
+    /// says more than `any`.
+    pub lineinfo_protos: usize,
+    pub typed_protos: usize,
     pub protos: Vec<ProtoSummary>,
 }
 
@@ -211,6 +226,27 @@ pub fn analyze_chunk(
             upvalue_names: proto.upvalue_names.clone(),
             imports: proto_imports.into_iter().collect(),
             notable_strings: proto_strings.into_iter().collect(),
+            lines: proto_line_span(proto),
+            param_types: proto
+                .types
+                .as_ref()
+                .map(|t| t.params.clone())
+                .unwrap_or_default(),
+            upvalue_types: proto
+                .types
+                .as_ref()
+                .map(|t| t.upvalues.clone())
+                .unwrap_or_default(),
+            local_types: proto
+                .types
+                .as_ref()
+                .map(|t| {
+                    t.locals
+                        .iter()
+                        .map(|l| format!("r{}: {} @{}+{}", l.reg, l.ty, l.start_pc, l.len))
+                        .collect()
+                })
+                .unwrap_or_default(),
         });
     }
 
@@ -272,8 +308,21 @@ pub fn analyze_chunk(
             suspected_vm_or_dispatcher,
             notes,
         },
+        lineinfo_protos: chunk.protos.iter().filter(|p| !p.lines.is_empty()).count(),
+        typed_protos: chunk
+            .protos
+            .iter()
+            .filter(|p| p.types.as_ref().is_some_and(|t| t.informative()))
+            .count(),
         protos: protos_out,
     }
+}
+
+/// Smallest and largest source line of a proto's code.
+pub(crate) fn proto_line_span(proto: &super::parser::LuauProto) -> Option<[u32; 2]> {
+    let lo = proto.lines.iter().min()?;
+    let hi = proto.lines.iter().max()?;
+    Some([*lo, *hi])
 }
 
 /// Format a [`BytecodeReport`] as concise human/AI-readable text.
@@ -337,17 +386,34 @@ pub fn format_report_text(report: &BytecodeReport) -> String {
             let _ = writeln!(out, "  * {note}");
         }
     }
-    let _ = writeln!(out, "Protos ({}):", report.protos.len());
+    let _ = writeln!(
+        out,
+        "Protos ({}): {} with source lines, {} with typeinfo",
+        report.protos.len(),
+        report.lineinfo_protos,
+        report.typed_protos
+    );
     for p in report.protos.iter().take(40) {
         let name = p.debug_name.as_deref().unwrap_or("<anonymous>");
+        let span = p
+            .lines
+            .map(|[lo, hi]| format!(" lines={lo}-{hi}"))
+            .unwrap_or_default();
+        let sig = if p.param_types.is_empty() {
+            String::new()
+        } else {
+            format!(" sig=({})", p.param_types.join(", "))
+        };
         let _ = writeln!(
             out,
-            "  proto#{} '{}' line={} params={}{} nups={} stack={} insns={} children={:?}",
+            "  proto#{} '{}' line={}{} params={}{}{} nups={} stack={} insns={} children={:?}",
             p.index,
             name,
             p.line_defined,
+            span,
             p.num_params,
             if p.is_vararg { "+" } else { "" },
+            sig,
             p.nups,
             p.max_stack,
             p.instruction_count,

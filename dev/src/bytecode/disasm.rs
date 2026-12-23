@@ -213,18 +213,37 @@ pub fn render_disasm_fallback(
         };
         let _ = writeln!(
             out,
-            "--   proto#{} `{}`{}{} line={} params={} nups={} stack={} insns={} consts={}",
+            "--   proto#{} `{}`{}{} line={}{} params={} nups={} stack={} insns={} consts={}",
             proto.index,
             sanitize_comment_line(name, 48),
             native_tag,
             main_tag,
             proto.line_defined,
+            super::analysis::proto_line_span(proto)
+                .map(|[lo, hi]| format!(" lines={lo}-{hi}"))
+                .unwrap_or_default(),
             proto.num_params,
             proto.nups,
             proto.max_stack,
             proto.instructions.len(),
             proto.constants.len()
         );
+        if let Some(t) = proto.types.as_ref().filter(|t| t.informative()) {
+            let _ = writeln!(
+                out,
+                "--     types: ({}) upvalues ({})",
+                t.params
+                    .iter()
+                    .map(|s| sanitize_comment_line(s, 24))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                t.upvalues
+                    .iter()
+                    .map(|s| sanitize_comment_line(s, 24))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         if !proto.local_names.is_empty() {
             let _ = writeln!(
                 out,
@@ -282,9 +301,13 @@ pub fn render_disasm_fallback(
             } else {
                 String::new()
             };
+            let line = proto
+                .line_at(pc)
+                .map(|l| format!(" L{l}"))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "--     {pc:04}: {op_name:<14} A={a} B={b} C={c} D={d}{aux_str}"
+                "--     {pc:04}:{line} {op_name:<14} A={a} B={b} C={c} D={d}{aux_str}"
             );
             pc += if has_aux { 2 } else { 1 };
             emitted += 1;
