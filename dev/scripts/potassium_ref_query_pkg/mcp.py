@@ -354,7 +354,7 @@ _COMPOSITE_TOOLS = [
     },
     {
         "name": "trace",
-        "description": "Graph tracing. mode=dependencies: N-hop requires/requiredBy. mode=callers: deep remote callers. mode=impact: blast radius of changing a script. mode=path: shortest path from query to target. mode=subgraph: N-hop neighborhood as compact arrows, Mermaid or JSON (format, max_nodes).",
+        "description": "Graph tracing. mode=dependencies: N-hop requires/requiredBy. mode=callers: deep remote callers. mode=impact: blast radius of changing a script. mode=path: shortest path from query to target with scriptId/line per step. Falls back to undirected traversal if needed; reversed steps do not imply causality. mode=subgraph: N-hop neighborhood as compact arrows, Mermaid or JSON (format, max_nodes).",
         "inputSchema": {
             "type": "object",
             "properties": {
