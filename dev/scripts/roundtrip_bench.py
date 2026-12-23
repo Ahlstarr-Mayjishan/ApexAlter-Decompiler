@@ -27,6 +27,7 @@ import difflib
 import importlib.util
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -271,6 +272,7 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
     kinds = Counter()
     examples: dict[str, str] = {}
     excerpts: dict[str, list[list[str]]] = {}  # group -> a few (original, closest output) excerpts
+    unmatched_lines: list[str] = []  # one line per function no output matches
     misbehave_lines = []
     no_gain_kinds = Counter()
     no_gain_lines: list[str] = []
@@ -337,7 +339,8 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
             kind, example = rt.difference_kind(orig.protos[index], cand.protos[ci] if ci is not None else None)
             kinds[kind] += 1
             examples.setdefault(kind, f"{stem} #{index} ({name}): {example}")
-            if originals and stem in originals and len(excerpts.setdefault(kind, [])) < 2:
+            unmatched_lines.append(f"- {stem} #{index} line {orig.protos[index].line}: {name} {closest[index][0]:.3f}, {kind}")
+            if originals and stem in originals and (len(excerpts.setdefault(kind, [])) < 2 or os.environ.get("RT_DIAG_ALL")):
                 excerpts[kind].append([
                     f"{stem} #{index} line {orig.protos[index].line} / {name} line {f.get('candidateLine')}: {example}",
                     *_excerpt(originals[stem].read_text("utf-8", "replace"), orig.protos[index].line),
@@ -355,13 +358,14 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
     out.append(f"**Functions no output matches** ({sum(kinds.values())}), by first difference in the closest output:")
     for kind, n in kinds.most_common(25):
         out.append(f"- {n} x {kind}" + (f" e.g. {examples[kind]}" if examples.get(kind) else ""))
-    for kind, _ in kinds.most_common(4):
+    out += ["", "All of them (case, function, first line, closest output and its score, first difference):", *sorted(unmatched_lines)]
+    for kind, _ in kinds.most_common(None if os.environ.get("RT_DIAG_ALL") else 4):
         for ex in excerpts.get(kind, []):
             out += ["", f"{kind}:", "```lua", *ex, "```"]
     return "\n".join(out) + "\n"
 
 
-def _excerpt(text: str, line: int | None, size: int = 14) -> list[str]:
+def _excerpt(text: str, line: int | None, size: int = 24 if os.environ.get("RT_DIAG_ALL") else 14) -> list[str]:
     if not line:
         return ["(no line)"]
     lines = text.splitlines()
