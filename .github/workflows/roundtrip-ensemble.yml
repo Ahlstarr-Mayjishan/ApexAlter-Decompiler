@@ -135,6 +135,20 @@ jobs:
             --json results/ensemble.json --md results/ensemble.md --diagnose
           cat results/ensemble.md >> "$GITHUB_STEP_SUMMARY"
 
+      - name: TEMP dump tovek outputs
+        run: |
+          mkdir -p dump
+          for f in dev/bench/corpus/*.luau conformance/*.luau; do
+            d=$(basename $(dirname $f)); n=$(basename $f .luau)
+            for o in 1 2; do
+              bin/luau/luau-compile --binary -O$o -g1 "$f" > "dump/${d}__O${o}__${n}.bin" || continue
+              timeout 10 bin/tovek/luau-lifter "dump/${d}__O${o}__${n}.bin" > "dump/${d}__O${o}__${n}.luau" 2>/dev/null || true
+            done
+          done
+          rm -f dump/*.bin
+          tar czf - dump | base64 -w0 > dump.b64
+          echo "DUMPSTART"; cat dump.b64; echo; echo "DUMPEND"
+
       - uses: actions/upload-artifact@v4
         with:
           name: roundtrip-ensemble
