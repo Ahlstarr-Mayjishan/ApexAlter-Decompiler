@@ -299,6 +299,10 @@ def run_exe(exe, args, log, capture=None):
 
 ABORTED = "aborted"
 OVERLAY_INTERVAL = 5.0  # seconds between evidence-overlay writes (evidence-only changes never rebuild)
+# Rebuild debounce: a burst of new scripts builds one gen-N once no new data has arrived for REBUILD_QUIET_S.
+# Continuous traffic still builds every REBUILD_MAX_WAIT_S (LiveReceiver.step, dirty_since check).
+REBUILD_QUIET_S = 1.0
+REBUILD_MAX_WAIT_S = 15.0
 
 
 SESSION_CAP = 32  # per-session totals kept in the carry; older ones fold into one "older" bucket
@@ -736,8 +740,8 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True, help="Output folder for generations")
     parser.add_argument("--exe", type=Path, required=True, help="potassium-rojo-tui.exe")
     parser.add_argument("--ws-port", type=int, default=0, help="Optional loopback WebSocket port (0 = off)")
-    parser.add_argument("--quiet", type=float, default=1.0, help="Seconds without new data before rebuilding")
-    parser.add_argument("--max-wait", type=float, default=15.0, help="Rebuild at least this often while data keeps streaming")
+    parser.add_argument("--quiet", type=float, default=REBUILD_QUIET_S, help="Seconds without new data before rebuilding")
+    parser.add_argument("--max-wait", type=float, default=REBUILD_MAX_WAIT_S, help="Rebuild at least this often while data keeps streaming")
     parser.add_argument("--interval", type=float, default=0.5, help="Polling interval for file changes")
     parser.add_argument("--keep", type=int, default=3, help="Generations to retain")
     parser.add_argument("--once", action="store_true", help="Build one generation and exit")

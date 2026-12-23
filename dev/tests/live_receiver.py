@@ -126,7 +126,7 @@ class ReceiverStateTests(unittest.TestCase):
         self.addCleanup(lambda: setattr(live, "run_exe", self.original))
         self.now = 100.0
 
-    def receiver(self, **kw):
+    def receiver(self, quiet=1.0, max_wait=15.0, **kw):
         def fake_exe(exe, args, log, capture=None):
             if args[0] == "--convert-native":
                 Path(args[3]).mkdir(parents=True)
@@ -136,7 +136,7 @@ class ReceiverStateTests(unittest.TestCase):
             return True
 
         live.run_exe = fake_exe
-        return live.LiveReceiver(self.base, self.out, "exe", 5, 1.0, 15.0, self.logs.append, **kw)
+        return live.LiveReceiver(self.base, self.out, "exe", 5, quiet, max_wait, self.logs.append, **kw)
 
     def tick(self, rx, seconds=0.5):
         self.now += seconds
@@ -345,6 +345,54 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertEqual(status["evidenceRev"], 2)
         self.assertEqual(self.overlay_file()["argShapes"][0]["count"], 3)  # recomputed from the file, not accumulated
         self.assertEqual((rx.overlays, len(self.builds)), (2, 1))
+
+    def debounced_receiver(self):
+        return self.receiver(live.REBUILD_QUIET_S, live.REBUILD_MAX_WAIT_S)
+
+    def test_burst_of_arrivals_inside_quiet_window_rebuilds_once(self):
+        agent = FakeAgent(self.base)
+        agent.status("steady")
+        rx = self.debounced_receiver()
+        agent.stream(1)
+        self.assertEqual(self.tick(rx)["generation"], 1)
+        for _ in range(10):  # 10 arrivals, 0.5 s apart: every gap is inside the 1 s quiet window
+            agent.stream(1)
+            self.assertIsNone(self.tick(rx))
+        self.assertEqual(len(self.builds), 1)
+        built = self.run_for(rx, 5)
+        self.assertEqual([status["generation"] for status in built], [2])
+        self.assertEqual(len(self.builds), 2)
+
+    def test_continuous_arrivals_still_rebuild_by_max_wait_cap(self):
+        agent = FakeAgent(self.base)
+        agent.status("steady")
+        rx = self.debounced_receiver()
+        agent.stream(1)
+        self.tick(rx)  # generation 1
+        start, build_times = self.now, []
+        for _ in range(int(40 / 0.5)):  # 40 s of arrivals every 0.5 s: never quiet for 1 s
+            agent.stream(1)
+            if self.tick(rx):
+                build_times.append(self.now)
+        self.assertGreaterEqual(len(build_times), 2)
+        self.assertLessEqual(len(build_times), 3)  # capped, not one per arrival (80 arrivals)
+        gaps = [later - earlier for earlier, later in zip([start] + build_times, build_times)]
+        self.assertTrue(all(gap <= live.REBUILD_MAX_WAIT_S + 0.5 for gap in gaps), gaps)
+
+    def test_single_arrival_rebuilds_after_quiet_window(self):
+        agent = FakeAgent(self.base)
+        agent.status("steady")
+        rx = self.debounced_receiver()
+        agent.stream(1)
+        self.tick(rx)  # generation 1
+        agent.stream(1)
+        arrival = self.now + 0.5  # the tick that first sees the new line
+        seen = []
+        for _ in range(10):
+            if self.tick(rx):
+                seen.append(self.now)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0] - arrival, live.REBUILD_QUIET_S)
 
     def test_manifest_change_still_builds_and_does_not_double_count(self):
         agent = FakeAgent(self.base)
