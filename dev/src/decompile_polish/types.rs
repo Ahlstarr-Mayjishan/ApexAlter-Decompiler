@@ -40,10 +40,15 @@ struct ParamEvidence {
     remote_func: bool,
     table_list: bool,
     callable: bool,
+    /// `type(p)` / `typeof(p)` in the body: the function expects more than one type.
+    type_tested: bool,
 }
 
 impl ParamEvidence {
     fn to_type_string(&self) -> Option<String> {
+        if self.type_tested {
+            return None;
+        }
         if self.remote_event {
             return Some("RemoteEvent".to_owned());
         }
@@ -251,6 +256,7 @@ pub fn infer_types(src: &str, tokens: &[Token]) -> (Vec<InferredFunctionSig>, Ve
             } else if prev == Some("(") && pos >= body_start + 2 {
                 match s(pos - 2) {
                     Some("pairs" | "ipairs" | "unpack") => ev.table_list = true,
+                    Some("type" | "typeof") => ev.type_tested = true,
                     Some("insert" | "remove" | "sort" | "find" | "clear" | "clone" | "freeze")
                         if pos >= body_start + 4 && s(pos - 4) == Some("table") =>
                     {
@@ -936,6 +942,16 @@ mod lesson_tests {
         assert!(res.source.contains("-- @inferred-locals"), "{}", res.source);
         let again = polish_luau_source_with_options(&res.source, true).source;
         assert_eq!(again, res.source);
+    }
+
+    #[test]
+    fn type_tested_param_gets_no_single_type() {
+        // conformance constructs.luau: `f` returns non-numbers early, then counts down numbers
+        let src = "local function f(p1)\n\tif type(p1) ~= \"number\" then return p1 end\n\treturn p1 + 1\nend\n\
+            local function g(p2) return p2 + 1 end\n";
+        let out = polish_luau_source_with_options(src, true).source;
+        assert_eq!(out.matches("@inferred-params").count(), 1, "{out}");
+        assert!(out.contains("-- @inferred-params p2: number"), "{out}");
     }
 
     #[test]
