@@ -2269,6 +2269,16 @@ class GameRefIndex:
         return {"query": query, "total": len(rows), "returned": len(selected),
                 "rows": selected, "deviceOnlyCount": table.get("deviceOnlyCount", 0)}
 
+    def get_prompts(self, query: str = "", limit: int = 40) -> dict:
+        table = self._meta("prompts", {}) or {}
+        rows = table.get("rows", [])
+        q = query.strip().lower()
+        if q:
+            rows = [r for r in rows if q in json.dumps(r, ensure_ascii=False).lower()]
+        selected = rows[:max(1, min(int(limit), 100))]
+        return {"query": query, "total": len(rows), "returned": len(selected), "rows": selected,
+                "kindCounts": table.get("kindCounts", {}), "instanceCount": table.get("instanceCount", 0)}
+
     def get_animation_hooks(self, query: str = "", limit: int = 40) -> dict:
         """Animation marker/keyframe hooks: script, line, marker name, animation, first remote or call in the handler."""
         hooks = self._meta("animationHooks", []) or []

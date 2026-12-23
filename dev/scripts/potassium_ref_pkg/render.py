@@ -18,6 +18,7 @@ from .packets import render_packets_markdown
 from .anticheat import render_anti_cheat_markdown
 from .animhooks import render_animation_hooks_markdown
 from .keybinds import render_keybinds_markdown
+from .prompts import render_prompts_markdown
 from . import privacy
 from .model import dedupe_sites, fix_code_spans, source_key_fn, FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
 from .argtypes import payload_compact
@@ -171,7 +172,7 @@ def bounded_preview(prefix, entries):
 
 
 _DEPTH_LABEL = {"analyzer": "phân tích riêng", "library-only": "chỉ nhận diện thư viện"}
-_OTHER_PAGES = ("GAME-BRAIN.md", "CHANGES.md", "WORLD-TREE.md", "ANTI-CHEAT-MAP.md", "ANIMATION-HOOKS.md", "KEYBINDS.md", "AGENT-QUICKSTART.md")
+_OTHER_PAGES = ("GAME-BRAIN.md", "CHANGES.md", "WORLD-TREE.md", "ANTI-CHEAT-MAP.md", "ANIMATION-HOOKS.md", "KEYBINDS.md", "PROMPTS.md", "AGENT-QUICKSTART.md")
 
 
 def render_readme(directory, graph):
@@ -1267,6 +1268,10 @@ def render(directory, export, graph, hashes):
     write_file(directory, "KEYBINDS.md", kb_main)
     for kb_name, kb_text in sorted(kb_pages.items()):
         write_file(directory, kb_name, kb_text)
+    pr_main, pr_pages = render_prompts_markdown(graph.get("prompts") or {}, bounded_preview)
+    write_file(directory, "PROMPTS.md", pr_main)
+    for pr_name, pr_text in sorted(pr_pages.items()):
+        write_file(directory, pr_name, pr_text)
     render_readme(directory, graph)
     # Clean the typed object (names in strings and keys, known UserId numbers) so graph.json and query.sqlite share it.
     graph = privacy.active().scrub_obj(graph)
@@ -1280,7 +1285,7 @@ def render(directory, export, graph, hashes):
     write_query_sqlite(directory, graph, graph_raw)
     write_file(directory, "hashes.json", json_bytes(hashes))
     write_file(directory, "PATH-MAP.tsv", path_map_tsv(export))
-    for name in ("README.md", "INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "ANIMATION-HOOKS.md", "KEYBINDS.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md", "FEATURES.md"):
+    for name in ("README.md", "INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "ANIMATION-HOOKS.md", "KEYBINDS.md", "PROMPTS.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md", "FEATURES.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     expected = {node.readable for node in export.scripts}

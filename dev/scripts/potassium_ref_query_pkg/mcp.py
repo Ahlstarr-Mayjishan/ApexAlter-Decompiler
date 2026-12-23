@@ -337,6 +337,7 @@ _LOOKUP_SECTIONS = {
     "features": ("get_features", None, 20),
     "animation": ("get_animation_hooks", None, 40),
     "keybinds": ("get_keybinds", None, 40),
+    "prompts": ("get_prompts", None, 40),
 }
 
 _COMPOSITE_TOOLS = [
@@ -408,7 +409,7 @@ _COMPOSITE_TOOLS = [
 
 _COMPOSITE_TOOLS.append({
     "name": "lookup",
-    "description": "Read one precomputed section of the game reference, filtered by query. section=mechanics: tags, attributes, keybinds, loops, signals, marketplace IDs, services, data tables (filter: that category). flows: execution flows. state_bus: attribute/tag writers, readers, listeners. classes: OOP metatable classes. ui: ScreenGui -> button -> script -> remote. surface: interaction surface (filter: domain). runtime: gameContext captured at export (filter: modules|config|attributes|connections|scripts|all). health: decompile coverage, provenance, low-readability scripts. areas: coverage map per area (network, UI, state, player data, ECS...) and detected libraries with versions. features: named game systems (Shop, Combat ...) across client and server with triggers, remotes and button -> remote -> server handler chains; a query naming one system returns it whole with a Mermaid diagram. keybinds: input actions, keys, state, handler spans and downstream remotes/attributes. animation: GetMarkerReachedSignal / KeyframeReached hooks (script, line, marker, animation, first remote or call in the handler).",
+    "description": "Read one precomputed section of the game reference, filtered by query. section=mechanics: tags, attributes, keybinds, loops, signals, marketplace IDs, services, data tables (filter: that category). flows: execution flows. state_bus: attribute/tag writers, readers, listeners. classes: OOP metatable classes. ui: ScreenGui -> button -> script -> remote. surface: interaction surface (filter: domain). runtime: gameContext captured at export (filter: modules|config|attributes|connections|scripts|all). health: decompile coverage, provenance, low-readability scripts. areas: coverage map per area (network, UI, state, player data, ECS...) and detected libraries with versions. features: named game systems (Shop, Combat ...) across client and server with triggers, remotes and button -> remote -> server handler chains; a query naming one system returns it whole with a Mermaid diagram. keybinds: input actions, keys, state, handler spans and downstream remotes/attributes. prompts: ProximityPrompts (path, action/object text, key, hold seconds, handler file:line, remote/attr effect, Kind = ClientHoldTween|ServerChannelled|Instant|?). animation: GetMarkerReachedSignal / KeyframeReached hooks (script, line, marker, animation, first remote or call in the handler).",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -824,6 +825,8 @@ def _dispatch_legacy(index: GameRefIndex, name: str, args: dict) -> dict:
             str(args.get("direction", "both")),
             bool(args.get("include_libraries", False)),
         )
+    if name == "get_prompts":
+        return index.get_prompts(str(args.get("query", "")), int(args.get("limit", 40)))
     if name == "get_keybinds":
         return index.get_keybinds(str(args.get("query", "")), int(args.get("limit", 40)))
     if name == "get_animation_hooks":
