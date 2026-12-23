@@ -52,7 +52,8 @@ score rises. So the merged source never scores below the best single candidate.
 Then ``repair`` rewrites statements a decompiler split or reshaped (a multiple
 assignment written as several, ``x += 1`` for ``x, y = x + 1, 2``, an alias local
 for a global such as ``vector.create``) and keeps a rewrite only if it makes one
-more function compile back exactly and none worse.
+more function compile back exactly and none worse; a function another candidate's
+text repairs to exact is spliced in the same way.
 
 Order matters: candidates are listed in trust order (Potassium's source, then
 each ``--alt`` as given). A score below exact proves nothing about behaviour,
@@ -1183,7 +1184,7 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
     }
     if merge and best is not None and len(results) > 1:
         out["merged"] = merge_functions(orig, compiler, candidates, results, best, table)
-        _repair_merged(orig, compiler, candidates[best][1], results[best], out["merged"])
+        _repair_merged(orig, compiler, candidates, results, best, out["merged"])
     if best is not None:
         merged = out.get("merged") or {}
         selected = merged if merged.get("functions") else results[best]
@@ -1193,21 +1194,57 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
     return out
 
 
-def _repair_merged(orig: Chunk, compiler: Path, best_src: bytes, best: dict, merged: dict) -> None:
-    """Run ``repair`` on the merged script (or the best one) and fold the result into ``merged``."""
-    if best.get("error") or merged["score"] >= EXACT:
+def _repair_merged(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], results: list[dict], best: int,
+                   merged: dict) -> None:  # fmt: skip
+    """Run ``repair`` on the merged script (or the best one) and fold the result into ``merged``.
+
+    A function the merged script still gets wrong may come from another candidate whose own
+    text repairs to exact (one decompiler writes ``x += p`` where the other writes temporaries),
+    so the other candidates are repaired too and such functions are spliced in.
+    """
+    if results[best].get("error") or merged["score"] >= EXACT:
         return
-    source = merged.get("source") or best_src
-    current = {"score": merged["score"], "functions": merged.get("functions") or best["functions"],
-               "counts": merged.get("counts") or best["counts"], "optLevel": best.get("optLevel")}  # fmt: skip
+    source = merged.get("source") or candidates[best][1]
+    current = {"score": merged["score"], "functions": merged.get("functions") or results[best]["functions"],
+               "counts": merged.get("counts") or results[best]["counts"], "optLevel": results[best].get("optLevel")}  # fmt: skip
     fixed = repair(orig, compiler, source, current)
-    merged["repaired"] = {"kept": fixed["kept"], "tried": fixed["tried"]}
-    if fixed["source"] is None:
+    kept, tried = Counter(fixed["kept"]), fixed["tried"]
+    text, current = (fixed["source"] or source), fixed
+    for ci, res in enumerate(results):
+        weak = {f["index"] for f in current["functions"] if f["score"] < EXACT}
+        if ci == best or res.get("error") or not weak:
+            continue
+        if all(f["score"] >= EXACT or f["index"] not in weak for f in res["functions"]):
+            continue
+        alt = repair(orig, compiler, candidates[ci][1], res)
+        tried += alt["tried"]
+        newly = [f["index"] for f in alt["functions"] if f["score"] >= EXACT and f["index"] in weak]
+        if not alt["source"] or not newly:
+            continue
+        alt_layout = _layout(orig, compiler, alt["source"])
+        for index in newly:
+            base_layout = _layout(orig, compiler, text if isinstance(text, bytes) else text.encode("utf-8"))
+            if base_layout is None or alt_layout is None:
+                break
+            spliced = _splice(base_layout, alt_layout, index)
+            if spliced is None:
+                continue
+            res2 = check_source(orig, compiler, spliced.encode("utf-8"))
+            before = {f["index"]: f["score"] for f in current["functions"]}
+            now = {f["index"]: f["score"] for f in res2.get("functions") or ()}
+            if not res2.get("error") and now.get(index, 0.0) >= EXACT and all(
+                f["score"] >= before.get(f["index"], 0.0) - 1e-9 for f in res2["functions"]
+            ):
+                text, current = spliced.encode("utf-8"), res2
+                kept["spliced"] += 1
+    merged["repaired"] = {"kept": dict(kept), "tried": tried}
+    if not kept:
         return
-    final = check_source(orig, compiler, fixed["source"])  # every level, as for any candidate
+    final = check_source(orig, compiler, text if isinstance(text, bytes) else text.encode("utf-8"))  # every level
     if final.get("error") or final["score"] <= merged["score"]:
         return
-    merged.update(score=final["score"], functions=final["functions"], counts=final["counts"], source=fixed["source"])
+    merged.update(score=final["score"], functions=final["functions"], counts=final["counts"],
+                  source=text if isinstance(text, bytes) else text.encode("utf-8"))  # fmt: skip
     merged.pop("partialCheck", None)
     if final.get("partialCheck"):
         merged["partialCheck"] = final["partialCheck"]

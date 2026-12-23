@@ -1239,6 +1239,19 @@ class WithCompiler(unittest.TestCase):
         self.assertEqual(fixed["kept"], {"join": 1})
         self.assertIn(b"self.x, a.y = self.x + (x), 20", fixed["source"])
 
+    def test_merge_takes_a_function_another_candidate_repairs_to_exact(self):
+        orig_src = (b"local function f(n)\n\treturn n * 2\nend\nlocal t = {}\nfunction t:add(x)\n"
+                    b"\tself.x, t.y = self.x + x, 20\n\treturn self\nend\nreturn f, t\n")  # fmt: skip
+        base = orig_src.replace(b"\tself.x, t.y = self.x + x, 20\n", b"\tlocal v = self.x + x\n\tself.x = v\n\tt.y = 20\n")
+        other = orig_src.replace(b"n * 2", b"n * 3").replace(
+            b"\tself.x, t.y = self.x + x, 20\n", b"\tself.x += x\n\tt.y = 20\n")  # fmt: skip
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        res = rt.pick(rt.parse(binary, roblox_encoded=False), COMPILER, [("a", base), ("b", other)], merge=True)
+        self.assertEqual(res["merged"]["score"], 1.0)
+        self.assertEqual(res["merged"]["repaired"]["kept"], {"spliced": 1})
+        self.assertIn(b"return n * 2", res["merged"]["source"])
+
     def test_repair_keeps_nothing_that_is_only_closer(self):
         # joining `a = 1` and `b = a + 1` reads the old `a`: closer bytecode, other behaviour
         orig_src = b"a = 1\nb = a + 1\nprint(a, b, c)\n"
