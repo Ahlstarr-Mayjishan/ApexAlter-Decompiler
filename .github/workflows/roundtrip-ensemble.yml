@@ -123,6 +123,8 @@ jobs:
           python -I dev/bench/prepare_conformance.py luau-src conformance --luau bin/luau/luau
 
       - name: Ensemble
+        env:
+          RT_DEBUG: "1"  # TEMP diagnosis, removed before review
         run: |
           mkdir -p results
           python -I dev/scripts/roundtrip_bench.py --bench-dir dev/bench --bin bin \

@@ -1075,6 +1075,14 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
                 if (other["swapped"] and other["score"] > merged["score"] + 1e-6
                         and (picked_by == "score" or other["score"] >= EXACT)):  # fmt: skip
                     merged = other
+        if os.environ.get("RT_DEBUG") and merged.get("noGain"):  # TEMP diagnosis, removed before review
+            print("RTDEBUG merged", merged["base"], merged["score"], [(n["index"], n["candidate"]) for n in merged["noGain"]], file=sys.stderr)
+            parents = {c: i for i, proto in enumerate(orig.protos) for c in proto.children}
+            for n in merged["noGain"]:
+                print("RTDEBUG parent chain", n["index"], parents.get(n["index"]), "main", orig.main, file=sys.stderr)
+            for i, res in enumerate(results):
+                print("RTDEBUG cand", res["candidate"], res["score"], [(f["index"], f["score"]) for f in res["functions"]], file=sys.stderr)
+                print("RTDEBUG source", res["candidate"], "<<<\n" + candidates[i][1].decode("utf-8", "replace")[:7000] + "\n>>>", file=sys.stderr)
         out["merged"] = merged
     return out
 
