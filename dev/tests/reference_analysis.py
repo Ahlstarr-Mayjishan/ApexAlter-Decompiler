@@ -3083,6 +3083,138 @@ return Sched
             if idx._db:
                 idx._db.close()
 
+    def _replace_same_size_graph(self):
+        path = self.fixture.root / "_ref/graph.json"
+        stamp = path.stat().st_mtime_ns
+        original = path.read_bytes()
+        changed = original.replace(b"AlphaWidget", b"BravoWidget")
+        self.assertNotEqual(original, changed)
+        self.assertEqual(len(original), len(changed))
+        tmp = path.with_suffix(".next")
+        tmp.write_bytes(changed)
+        os.utime(tmp, ns=(stamp, stamp))
+        os.replace(tmp, path)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+
+    def test_index_freshness_replacement_while_opening(self):
+        from potassium_ref_query_pkg import mcp
+        from potassium_ref_query_pkg.index import GameRefIndex
+        import sqlite3
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        for startup in (True, False):
+            with self.subTest(startup=startup):
+                graph = self.fixture.root / "_ref/graph.json"
+                graph.write_bytes(graph.read_bytes().replace(b"BravoWidget", b"AlphaWidget"))
+                holder = None if startup else mcp._IndexHolder(self.fixture.root)
+                if holder:
+                    stamp = graph.stat().st_mtime_ns + 2_000_000_000
+                    os.utime(graph, ns=(stamp, stamp))
+                opened = []
+                def replace_during_open(*args, **kwargs):
+                    index = GameRefIndex(*args, **kwargs)
+                    opened.append(index)
+                    if len(opened) == 1:
+                        self._replace_same_size_graph()
+                    return index
+                try:
+                    with mock.patch.object(mcp, "GameRefIndex", side_effect=replace_during_open):
+                        if startup:
+                            holder = mcp._IndexHolder(self.fixture.root)
+                        self.assertIn("BravoWidget", holder.get()._node_lookup("widget")["logicalPath"])
+                    self.assertEqual(len(opened), 2)
+                    self.assertEqual(holder.reloads, 0 if startup else 1)
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        opened[0]._db.execute("SELECT 1")
+                finally:
+                    if holder:
+                        holder.close()
+
+    def test_index_freshness_continuous_replacements_keep_last_good_index(self):
+        from potassium_ref_query_pkg import mcp
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        holder = mcp._IndexHolder(self.fixture.root)
+        graph = self.fixture.root / "_ref/graph.json"
+        def touch():
+            stamp = graph.stat().st_mtime_ns + 2_000_000_000
+            os.utime(graph, ns=(stamp, stamp))
+        def racing_open(*args, **kwargs):
+            index = GameRefIndex(*args, **kwargs)
+            touch()
+            return index
+        try:
+            original = holder.index
+            touch()
+            with mock.patch.object(mcp, "GameRefIndex", side_effect=racing_open) as opening:
+                self.assertIs(holder.get(), original)
+                self.assertEqual(opening.call_count, 2)
+                self.assertEqual(holder.reloads, 0)
+            self.assertIsNot(holder.get(), original)
+            self.assertEqual(holder.reloads, 1)
+        finally:
+            holder.close()
+
+    def test_index_freshness_generation_removed_or_reverted_during_open(self):
+        from potassium_ref_query_pkg import mcp
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        live = self.base / "live"
+        live.mkdir()
+        second = live / "gen-000002"
+        shutil.copytree(self.fixture.root, second)
+        def publish(n):
+            (live / "live-status.json").write_text(json.dumps({
+                "workspace": f"gen-{n:06d}", "generation": n}), encoding="utf-8")
+        publish(1)
+        def switch_before_open(path, **kwargs):
+            publish(2)
+            return GameRefIndex(path, **kwargs)
+        with mock.patch.object(mcp, "GameRefIndex", side_effect=switch_before_open) as opening:
+            holder = mcp._IndexHolder(live)
+            self.assertEqual(opening.call_count, 2)
+        try:
+            original = holder.index
+            self.assertEqual(holder._active, second)
+            shutil.copytree(self.fixture.root, live / "gen-000001")
+            publish(1)
+            with mock.patch.object(mcp, "GameRefIndex", side_effect=switch_before_open):
+                self.assertIs(holder.get(), original)
+            self.assertEqual(holder.reloads, 0)
+            self.assertFalse(holder.changed)
+        finally:
+            holder.close()
+
+    def test_index_freshness_stale_same_size_sqlite(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        self._replace_same_size_graph()
+        index = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            self.assertIn("BravoWidget", index._node_lookup("widget")["logicalPath"])
+            self.assertTrue(index._full_loaded)
+        finally:
+            if index._db is not None:
+                index._db.close()
+
+    def test_index_freshness_atomic_replacement_with_preserved_timestamp(self):
+        from potassium_ref_query_pkg.mcp import _IndexHolder
+        self.fixture.add("widget", "AlphaWidget", "specials", "return 1")
+        self.fixture.write().graph()
+        holder = _IndexHolder(self.fixture.root)
+        try:
+            self.assertFalse(holder.get()._full_loaded)
+            self.assertTrue(holder._prewarm_once())
+            self._replace_same_size_graph()
+            self.assertIn("BravoWidget", holder.get()._node_lookup("widget")["logicalPath"])
+            holder.get()
+            self.assertEqual(holder.reloads, 1)
+        finally:
+            holder.close()
+
     def test_search_scripts_sqlite_path_matches_full_graph(self):
         if str(ROOT / "scripts") not in sys.path:
             sys.path.insert(0, str(ROOT / "scripts"))

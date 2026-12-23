@@ -2,6 +2,7 @@
 from __future__ import annotations
 from array import array
 import collections
+import hashlib
 import heapq
 from itertools import accumulate
 import json
@@ -679,23 +680,31 @@ class GameRefIndex:
         db_path = self.ref / "query.sqlite"
         if not db_path.is_file():
             return False
+        conn = None
         try:
-            graph_size = (self.ref / "graph.json").stat().st_size
+            graph_path = self.ref / "graph.json"
+            graph_size = graph_path.stat().st_size
             uri = db_path.resolve().as_uri() + "?mode=ro"
             # check_same_thread=False: the MCP server may build an index on its prewarm thread and hand it to the main
             # thread; the connection is still used by one thread at a time.
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
-            row = conn.execute("SELECT v FROM meta WHERE k = 'graphSize'").fetchone()
-            if not row or int(row[0]) != graph_size:
-                conn.close()
+            meta = dict(conn.execute("SELECT k, v FROM meta WHERE k IN ('graphSize', 'graphSha256', 'headerLines')"))
+            if int(meta.get("graphSize", -1)) != graph_size:
                 return False
-            hl = conn.execute("SELECT v FROM meta WHERE k = 'headerLines'").fetchone()
-            if hl:
-                self.header_lines = int(hl[0])
+            # A replacement graph can have exactly the same length. Check the
+            # producer's digest once per open without materializing its JSON.
+            with graph_path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != meta.get("graphSha256"):
+                    return False
+            if "headerLines" in meta:
+                self.header_lines = int(meta["headerLines"])
             self._db = conn
             return True
-        except Exception:
+        except (OSError, sqlite3.Error, TypeError, ValueError):
             return False
+        finally:
+            if conn is not None and self._db is not conn:
+                conn.close()
 
     def _meta(self, key: str, default=None):
         if self._full_loaded:
