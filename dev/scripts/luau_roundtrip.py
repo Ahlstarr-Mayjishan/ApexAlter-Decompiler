@@ -1126,13 +1126,22 @@ def check_source(orig: Chunk, compiler: Path, source: bytes, *, _completed: dict
     return best
 
 
+def _dominates(a: dict, b: dict) -> bool:
+    """``a`` scores at least as high as ``b`` on every function ``b`` has."""
+    if a.get("error"):
+        return False
+    mine = {f["index"]: f["score"] for f in a["functions"]}
+    return all(mine.get(f["index"], 0.0) >= f["score"] for f in b["functions"])
+
+
 def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge: bool = False) -> dict:
     """Score candidates; the best script score wins, ties keep the earlier candidate.
 
     Candidates come in trust order (most reliable decompiler first). A round-trip
     score below exact proves nothing about behaviour, so when no candidate is
     exact the first one that compiles is kept unless another beats it by more
-    than ``TRUST_MARGIN``; the merge then only takes exact functions from others.
+    than ``TRUST_MARGIN``, or scores at least as high on every function; the
+    merge then only takes exact functions from others.
 
     ``functions`` says, for every original function, which candidate matched it
     best and how sure that is. With ``merge`` the best script is also patched
@@ -1154,7 +1163,10 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
     if best is not None and results[best]["score"] < EXACT:
         trusted = next((i for i, r in enumerate(results) if not r.get("error")), best)
         if trusted != best and results[best]["score"] - results[trusted]["score"] <= TRUST_MARGIN:
-            best, picked_by = trusted, "trust"
+            if _dominates(results[best], results[trusted]):
+                picked_by = "dominates"  # at least as close on every function, so trust has nothing to protect
+            else:
+                best, picked_by = trusted, "trust"
     table = function_table(results)
     out = {
         "best": results[best]["candidate"] if best is not None else None,

@@ -1377,6 +1377,19 @@ class WithCompiler(unittest.TestCase):
         res = rt.pick(orig, COMPILER, [("c", c), ("b", b)])
         self.assertEqual((res["best"], res["pickedBy"]), ("b", "score"))
 
+    def test_no_exact_candidate_yields_to_one_at_least_as_close_everywhere(self):
+        orig = self._two()
+        a = self.TWO.replace(b"x + 1", b"x + 2").replace(b"y / 5", b"y / 6")  # f and g wrong
+        b = self.TWO.replace(b"y / 5", b"y / 6")  # only g wrong, the same way
+        margin, rt.TRUST_MARGIN = rt.TRUST_MARGIN, 1.0  # inside the trust margin whatever the gap
+        try:
+            res = rt.pick(orig, COMPILER, [("a", a), ("b", b)], merge=True)
+        finally:
+            rt.TRUST_MARGIN = margin
+        self.assertLess(res["bestScore"], 1.0)
+        self.assertEqual((res["best"], res["pickedBy"]), ("b", "dominates"))
+        self.assertEqual(res["merged"]["swapped"], {})
+
     def test_merge_into_a_guess_takes_only_exact_functions(self):
         orig = self._two()
         a = self.TWO.replace(b"y * 3, y - 4, y / 5", b"y * 3, y - 4")  # g: 0.88
