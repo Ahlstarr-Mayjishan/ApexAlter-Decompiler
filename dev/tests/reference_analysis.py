@@ -1295,6 +1295,151 @@ return {}
         ])
         self.assertEqual(disambig, ["LootObject", "Combat/Ping", "Map/Ping"])
 
+    def test_diff_protocol_order_and_tag_only_changes(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces, format_diff_markdown
+        old, new = self.base / "old", self.base / "new"
+        def write(root, commands, tag):
+            folder = root / "_ref"
+            folder.mkdir(parents=True, exist_ok=True)
+            graph = dict(nodes=[], protocol=[dict(logicalPath="Shared", commands=row) for row in commands],
+                         stateBus=dict(tags=[dict(key=tag)]))
+            (folder / "graph.json").write_bytes(ref.json_bytes(graph))
+        write(old, [["A", "Common"], ["B", "Common"]], "OldTag")
+        write(new, [["B", "Common"], ["A", "Common"]], "NewTag")
+        diff = semantic_diff_workspaces(old, new)
+        self.assertEqual(diff["remotes"]["commandChanges"], [])
+        report = format_diff_markdown(diff)
+        self.assertIn("NewTag", report)
+        self.assertIn("OldTag", report)
+        write(new, [["C"], ["B", "Common"]], "NewTag")
+        changes = semantic_diff_workspaces(old, new)["remotes"]["commandChanges"]
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["addedCommands"], ["C"])
+        self.assertEqual(changes[0]["removedCommands"], ["A"])
+
+    def test_table_diff_missing_duplicate_and_partial_sources(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces, format_diff_markdown
+        for side in ("old", "new"):
+            root = self.base / side / "_ref"
+            (root / "readable").mkdir(parents=True)
+            tables = []
+            for key in ("Missing", "Partial", "Exact", "Duplicate", "Duplicate"):
+                rel = f"readable/{key}.luau"
+                tables.append(dict(logicalPath=key, readableFile=rel))
+                if key == "Missing" and side == "new":
+                    continue
+                body = "return {\n    A = 1,\n}\n"
+                if key in ("Partial", "Exact"):
+                    keys = list(range(401 if key == "Partial" else 400))
+                    if side == "new":
+                        keys.reverse()
+                    body = "return {\n" + "".join(f"    K{i} = {i},\n" for i in keys) + "}\n"
+                (root / rel).write_text(body, encoding="utf-8")
+            graph = dict(headerLines=0, nodes=[], mechanics=dict(dataTables=tables))
+            (root / "graph.json").write_bytes(ref.json_bytes(graph))
+        diff = semantic_diff_workspaces(self.base / "old", self.base / "new")
+        self.assertEqual(diff["dataTableDiffs"], [])
+        coverage = diff["tableCoverage"]
+        self.assertEqual(coverage["unavailable"], ["Missing"])
+        self.assertEqual(coverage["ambiguous"], ["Duplicate"])
+        self.assertEqual(coverage["partial"], ["Partial"])
+        self.assertIn("unavailable", format_diff_markdown(diff))
+
+    def test_table_diff_prioritizes_changed_modules(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        for side, damage in (("old", 1), ("new", 2)):
+            ws = Fixture(self.base / side)
+            for i in range(32):
+                value = damage if i == 31 else 1
+                ws.add(f"t{i}", f"ItemData{i:02d}", "specials",
+                       "return {\n" + "".join(f"    {k} = {{\n        Damage = {value},\n    }},\n"
+                                               for k in ("Sword", "Bow", "Rod")) + "}\n")
+            ws.write().graph()
+        diff = GameRefIndex(ws.root).get_update_diff(str(self.base / "old"))
+        self.assertEqual(diff["summary"]["dataTablesChanged"], 1)
+        self.assertTrue(diff["dataTableDiffs"][0]["module"].endswith("ItemData31"))
+        self.assertEqual(diff["tableCoverage"]["identical"], 31)
+        self.assertEqual(diff["tableCoverage"]["deferred"], 0)
+
+    def test_script_churn_graph_fallback(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        old = self.fixture
+        new = Fixture(self.base / "new")
+        old.add("same", "Shared", "specials", "return 1")
+        new.add("renumbered", "Shared", "specials", "return 2")
+        new.add("extra", "NewModule", "specials", "return 3")
+        old.write().graph()
+        new.write().graph()
+        idx = GameRefIndex(new.root)
+        for ws in (old, new):
+            (ws.root / "_ref/hashes.json").unlink()
+            diff = idx.get_update_diff(str(old.root), as_markdown=True)
+            self.assertEqual(diff["summary"]["scriptsAdded"], 1)
+            self.assertEqual(diff["summary"]["scriptsRemoved"], 0)
+            self.assertFalse(diff["summary"]["scriptHashesCompared"])
+            self.assertTrue(diff["scripts"]["added"][0].endswith("/NewModule"))
+            reverse = GameRefIndex(old.root).get_update_diff(str(new.root))
+            self.assertEqual(reverse["scripts"]["removed"], diff["scripts"]["added"])
+            self.assertEqual(reverse["summary"]["scriptsAdded"], 0)
+            self.assertEqual(diff["scripts"]["comparison"], "paths-only")
+            self.assertIn("modifications unknown", diff["markdown"])
+
+    def test_script_churn_stale_hashes_same_paths(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces
+        old = self.fixture
+        new = Fixture(self.base / "new")
+        for ws, value in ((old, 1), (new, 2)):
+            ws.add("same", "Shared", "specials", f"return {value}")
+            ws.write().graph()
+        self.assertEqual(semantic_diff_workspaces(old.root, new.root)["summary"]["scriptsModified"], 1)
+        (new.root / "_ref/hashes.json").write_bytes((old.root / "_ref/hashes.json").read_bytes())
+        diff = semantic_diff_workspaces(old.root, new.root)
+        self.assertEqual(diff["scripts"]["comparison"], "paths-only")
+        with self.assertRaisesRegex(ref.RefError, "do not match"):
+            old.graph(previous=new.root)
+
+    def test_script_churn_incomplete_hashes(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        old = self.fixture
+        new = Fixture(self.base / "new")
+        old.add("same", "Shared", "specials", "return 1")
+        new.add("same", "Shared", "specials", "return 2")
+        new.add("extra", "NewModule", "specials", "return 3")
+        old.write().graph()
+        new.write().graph()
+        path = old.root / "_ref/hashes.json"
+        original = path.read_bytes()
+        rows = json.loads(original)["scripts"]
+        idx = GameRefIndex(new.root)
+        for bad in (rows[:-1], [rows[0], rows[0]], [rows[0], dict(rows[1], sha256="bad")],
+                    [rows[0], dict(rows[1], pathSegments=["Wrong"])], [None], None, "{"):
+            with self.subTest(bad=type(bad).__name__):
+                path.write_bytes(b"{" if bad == "{" else ref.json_bytes({"scripts": bad}))
+                diff = idx.get_update_diff(str(old.root), as_markdown=True)
+                self.assertEqual(diff["summary"]["scriptsAdded"], 1)
+                self.assertEqual(diff["summary"]["scriptsRemoved"], 0)
+                self.assertEqual(diff["scripts"]["comparison"], "paths-only")
+                self.assertIn("modifications unknown", diff["markdown"])
+        path.write_bytes(original)
+        self.assertEqual(idx.get_update_diff(str(old.root))["summary"]["scriptsModified"], 1)
+
+    def test_script_churn_duplicate_order_and_counts(self):
+        from potassium_ref_query_pkg.diff_engine import semantic_diff_workspaces
+        old = self.fixture
+        new = Fixture(self.base / "new")
+        for ws, values in ((old, (1, 2, 3)), (new, (4, 3))):
+            for i, value in enumerate(values):
+                ws.add(f"m{i}", "Shared", "specials", f"return {value}")
+            ws.write().graph()
+        diff = semantic_diff_workspaces(old.root, new.root)
+        self.assertEqual(diff["summary"]["scriptsRemoved"], 1)
+        self.assertEqual(diff["summary"]["scriptsModified"], 1)
+        path = old.root / "_ref/hashes.json"
+        hashes = json.loads(path.read_bytes())
+        hashes["scripts"].reverse()
+        path.write_bytes(ref.json_bytes(hashes))
+        self.assertEqual(diff, semantic_diff_workspaces(old.root, new.root))
+
     def test_wave7_ui_map_and_semantic_update_diff(self):
         # Build v1 workspace with StarterGui/ShopGui + ItemDatabase (Katana Damage=55)
         self.fixture.nodes.extend([

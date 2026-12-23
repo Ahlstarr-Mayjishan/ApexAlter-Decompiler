@@ -12,7 +12,7 @@ from .diagrams import build_graphs_markdown
 from .brain_precompute import precompute
 from .feature_map import build_features, render_features_markdown
 from .fast_index import write_query_sqlite
-from .graph import _is_library_node, _subsystem_name
+from .graph import _is_library_node, _subsystem_name, script_hashes_digest
 from .knowledge import LIBRARIES_PAGE
 from .packets import render_packets_markdown
 from .anticheat import render_anti_cheat_markdown
@@ -1263,6 +1263,7 @@ def render(directory, export, graph, hashes):
     precompute(graph)
     write_file(directory, "FEATURES.md", render_features_markdown(graph["features"], max_bytes=PAGE_BYTES - 300))
     hashes = privacy.active().scrub_obj(hashes)
+    graph["scriptHashesDigest"] = script_hashes_digest(hashes["scripts"])
     graph_raw = json_bytes(graph)
     write_file(directory, "graph.json", graph_raw)
     write_query_sqlite(directory, graph, graph_raw)

@@ -1,5 +1,6 @@
 """Whole-game graph construction: PageRank hubs, runtime-clone dedup, flows, diffs, and spy fusion."""
 import collections
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,6 +39,12 @@ def watched(segments, watch):
     return any(len(parts := tuple(item.split("/"))) <= len(segments) and tuple(segments[-len(parts):]) == parts for item in watch)
 
 
+def script_hashes_digest(rows):
+    """Bind graph and hash rows independently of export order. Also used by standalone diff."""
+    pairs = sorted((row["id"], row["sha256"]) for row in rows)
+    return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
 def load_previous(path):
     if path is None:
         return None
@@ -72,6 +79,10 @@ def load_previous(path):
                             raise ValueError("Invalid user identity")
                     except (ValueError, TypeError, KeyError) as error:
                         raise RefError("Invalid previous remote user identity") from error
+    if "scriptHashesDigest" in graph:
+        if (not all(isinstance(row.get("id"), str) for row in hashes["scripts"])
+                or script_hashes_digest(hashes["scripts"]) != graph["scriptHashesDigest"]):
+            raise RefError("Previous script hashes do not match graph.json")
     return hashes
 
 
