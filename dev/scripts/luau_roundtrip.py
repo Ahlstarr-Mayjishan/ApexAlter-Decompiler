@@ -39,7 +39,11 @@ The comparison measures round-trip similarity, not runtime equivalence.
 
 Per-function ensemble: every result has a ``functions`` table with, for each
 original function, the winning candidate, its score, the runner-up, the margin,
-which candidates compile back exactly, and a confidence (high/medium/low/none).
+which candidates score exactly, and a confidence (high/medium/low/none).
+selectedScore and selectedConfidence describe the actual selected output after
+any swaps. selectedReason explains evidence gaps. selectedPartialCheck flags
+an interrupted optimization sweep that still produced a usable score. These are similarity bands,
+not probabilities or proof of equivalent runtime behaviour.
 With ``--merge`` (``pick``, ``export``) or by default (``folder``), the best
 script is patched with each function that another candidate got right: the
 function's text is spliced in, captured locals are renamed to the base script's
@@ -85,6 +89,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import copy
 import difflib
 import hashlib
 import json
@@ -1081,7 +1086,13 @@ def compile_source(compiler: Path, source: bytes, level: int, debug: int = 1) ->
     return out, None
 
 
-def check_source(orig: Chunk, compiler: Path, source: bytes) -> dict:
+def _failure_category(error: str) -> str:
+    """Only stable categories belong in counters and partial-check metadata."""
+    return {"compile-timeout": "compile-timeout", "compile-launch-error": "compile-launch-error",
+            "recompiled bytecode unreadable": "unreadable-bytecode"}.get(error.split(":", 1)[0], "compile-error")
+
+
+def check_source(orig: Chunk, compiler: Path, source: bytes, *, _completed: dict[bytes, dict] | None = None) -> dict:
     """Compile ``source`` at each optimisation level and keep the closest match."""
     best: dict | None = None
     error = None
@@ -1106,6 +1117,12 @@ def check_source(orig: Chunk, compiler: Path, source: bytes) -> dict:
             for p in orig.protos
         ]
         return {"score": 0.0, "error": error, "functions": functions, "counts": bucket_counts(functions)}
+    # A later optimisation level may have failed after an earlier one scored.
+    # Let another candidate retry the full check in that case.
+    if error:
+        best["partialCheck"] = {"reason": _failure_category(error), "failedOptLevel": level}
+    elif _completed is not None:
+        _completed[source] = best
     return best
 
 
@@ -1122,8 +1139,14 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
     with better functions from the others (see ``merge_functions``).
     """
     results = []
+    # Scope reuse to one original chunk and compiler. Keep independent result
+    # records so candidate labels, trust order and downstream edits stay local.
+    completed = {} if len(candidates) > 1 else None
     for name, source in candidates:
-        res = check_source(orig, compiler, source)
+        if completed and source in completed:
+            res = copy.deepcopy(completed[source])
+        else:
+            res = check_source(orig, compiler, source, _completed=completed)
         res["candidate"] = name
         results.append(res)
     best = max(range(len(results)), key=lambda i: (results[i]["score"], -i)) if results else None
@@ -1144,6 +1167,12 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
     }
     if merge and best is not None and len(results) > 1:
         out["merged"] = merge_functions(orig, compiler, candidates, results, best, table)
+    if best is not None:
+        merged = out.get("merged") or {}
+        selected = merged if merged.get("functions") else results[best]
+        _annotate_selected(table, selected)
+        if selected.get("partialCheck"):
+            out["selectedPartialCheck"] = selected["partialCheck"]
     return out
 
 
@@ -1184,8 +1213,7 @@ def _lex(text: str):
 
 
 def confidence(score: float, agree: int) -> str:
-    """high: compiles back to the same bytecode (and another decompiler agrees, or nothing better exists);
-    medium: close; low: differs; none: far or nothing compiled."""
+    """Similarity band. Candidate agreement is reported separately in exactBy."""
     if score >= EXACT:
         return "high"
     if score >= CLOSE:
@@ -1193,6 +1221,31 @@ def confidence(score: float, agree: int) -> str:
     if score >= DIFFERS:
         return "low"
     return "none"
+
+
+def _annotate_selected(table: list[dict], selected: dict) -> None:
+    """Keep best-per-function rankings separate from what the selected script contains."""
+    by_index = {f["index"]: f for f in selected["functions"]}
+    error = selected.get("error")
+    if error:
+        failure = _failure_category(error)
+    for row in table:
+        fn = by_index.get(row["index"])
+        if error:
+            reason = failure
+        elif fn is None or fn.get("reason") == "missing-in-candidate":
+            reason = "missing-in-candidate"
+        elif fn.get("reason") == "undeclared-local":
+            reason = "undeclared-local"
+        elif fn.get("evidence") == "insufficient" or fn.get("reason") == "insufficient-evidence":
+            reason = "insufficient-evidence"
+        else:
+            reason = None
+        score = None if error or reason == "missing-in-candidate" else fn["score"]
+        row["selectedScore"] = score
+        row["selectedConfidence"] = "none" if reason else confidence(score, 0)
+        if reason:
+            row["selectedReason"] = reason
 
 
 def function_table(results: list[dict]) -> list[dict]:
@@ -1558,6 +1611,7 @@ def merge_functions(
         **({"noGain": no_gain} if no_gain else {}),
         "counts": current["counts"],
         "functions": current["functions"] if swapped else None,
+        **({"partialCheck": current["partialCheck"]} if swapped and current.get("partialCheck") else {}),
         "source": merged_source,
     }
 
@@ -1691,8 +1745,13 @@ def _tally(totals: Counter, result: dict) -> None:
     totals["best:" + bucket(result["bestScore"] or 0.0)] += 1
     if result.get("pickedBy") == "trust":
         totals["pick:trust"] += 1  # no exact candidate; kept the trusted decompiler's output
+    if result.get("selectedPartialCheck"):
+        totals["selectedPartial:" + result["selectedPartialCheck"]["reason"]] += 1
     for row in result["functions"]:
         totals["fn:total"] += 1
+        totals["selectedConfidence:" + row["selectedConfidence"]] += 1
+        if row.get("selectedReason"):
+            totals["selectedReason:" + row["selectedReason"]] += 1
         if row["winner"] and row["margin"] == 0:
             totals["fn:tie"] += 1  # first candidate keeps it, but nobody "won"
         elif row["winner"]:
@@ -1732,17 +1791,22 @@ def _script_entry(result: dict, texts: bool = False) -> tuple[dict, bytes | None
                 "score": c["score"],
                 "error": c.get("error"),
                 "optLevel": c.get("optLevel"),
+                **({"partialCheck": c["partialCheck"]} if c.get("partialCheck") else {}),
                 "counts": c["counts"],
                 "functions": c["functions"],
             }
             for c in result["candidates"]
         ],
     }
+    if result.get("selectedPartialCheck"):
+        entry["selectedPartialCheck"] = result["selectedPartialCheck"]
     source = None
     merged = result.get("merged")
     if merged:
         source = merged.get("source")
         entry["merged"] = {k: merged.get(k) for k in ("score", "base", "swapped", "tried", "skipped", "counts", "functions")}
+        if merged.get("partialCheck"):
+            entry["merged"]["partialCheck"] = merged["partialCheck"]
         if merged.get("noGain"):  # source text only when asked (bench diagnosis on public test code)
             entry["merged"]["noGain"] = [n if texts else {k: v for k, v in n.items() if not k.endswith("Text")}
                                          for n in merged["noGain"]]  # fmt: skip

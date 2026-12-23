@@ -855,6 +855,44 @@ class Ensemble(unittest.TestCase):
         body = "(p) u1 = u1 + p.u1 + t:u1(u1) return u1 end"
         self.assertEqual(rt._rename(body, {"u1": "v1"}), "(p) v1 = v1 + p.u1 + t:u1(v1) return v1 end")
 
+    def test_selected_confidence_tracks_actual_output(self):
+        from collections import Counter
+
+        inputs = [("a", self.inverted), ("b", self.swapped)]
+        result = rt.pick(load("sample.bin"), Path("stub"), inputs)
+        loop = next(row for row in result["functions"] if row["name"] == "loop")
+        self.assertEqual((result["best"], loop["winner"], loop["confidence"]), ("a", "b", "high"))
+        self.assertEqual(loop["selectedConfidence"], "medium")
+        self.assertLess(loop["selectedScore"], loop["score"])
+        totals = Counter()
+        rt._tally(totals, result)
+        self.assertEqual(totals["selectedConfidence:high"], 3)
+        self.assertEqual(totals["selectedConfidence:medium"], 1)
+        merged = rt.pick(load("sample.bin"), Path("stub"), inputs, merge=True)
+        self.assertTrue(all(f["selectedConfidence"] == "high" for f in merged["functions"]))
+        self.assertTrue(all(f["selectedScore"] == 1 for f in merged["functions"]))
+
+    def test_selected_confidence_abstains_on_missing_evidence(self):
+        failed = rt.pick(load("sample.bin"), Path("stub"), [("failed", b"unavailable")])
+        for row in failed["functions"]:
+            self.assertEqual(row["selectedConfidence"], "none")
+            self.assertEqual(row["selectedReason"], "compile-error")
+            self.assertIsNone(row["selectedScore"])
+        for error, expected in (("compile-timeout", "compile-timeout"), ("compile-launch-error", "compile-launch-error"),
+                                ("recompiled bytecode unreadable: detail", "unreadable-bytecode")):
+            row = {"index": 0}
+            rt._annotate_selected([row], {"functions": [], "error": error})
+            self.assertEqual(row["selectedReason"], expected)
+            self.assertIsNone(row["selectedScore"])
+        rows = [{"index": i} for i in range(4)]
+        selected = [{"index": 2, "score": 0.9999, "evidence": "insufficient"},
+                    {"index": 0, "score": 1.0, "reason": "undeclared-local"},
+                    {"index": 1, "score": 0, "reason": "missing-in-candidate"}]
+        rt._annotate_selected(rows, {"functions": selected})
+        self.assertEqual([r["selectedReason"] for r in rows],
+                         ["undeclared-local", "missing-in-candidate", "insufficient-evidence", "missing-in-candidate"])
+        self.assertTrue(all(r["selectedConfidence"] == "none" for r in rows))
+
     def test_function_table_names_winner_and_confidence(self):
         res = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.swapped)])
         rows = {f["name"]: f for f in res["functions"]}
@@ -865,6 +903,75 @@ class Ensemble(unittest.TestCase):
         self.assertGreater(rows["loop"]["margin"], 0)
         self.assertEqual(res["functionWinners"], {"a": 1, "b": 1})
         self.assertNotIn("merged", res)
+
+    def test_duplicate_sources_reuse_only_completed_checks(self):
+        from unittest.mock import patch
+
+        candidates = [("first", self.inverted), ("second", self.inverted), ("third", self.swapped)]
+        with patch.object(rt, "compile_source", wraps=rt.compile_source) as compile_mock:
+            picked = rt.pick(load("sample.bin"), Path("stub"), candidates)
+            self.assertEqual(compile_mock.call_count, 2 * len(rt.OPT_LEVELS))
+        first, second, third = picked["candidates"]
+        self.assertEqual([first["candidate"], second["candidate"], third["candidate"]], ["first", "second", "third"])
+        self.assertEqual(first["functions"], second["functions"])
+        first["functions"][0]["score"] = -1
+        self.assertNotEqual(second["functions"][0]["score"], -1)
+
+    def test_partial_check_keeps_score_and_exposes_only_failure_category(self):
+        from collections import Counter
+        from unittest.mock import patch
+
+        binary = self.by_source[self.inverted]
+        for failure, category in (((None, "compile-timeout"), "compile-timeout"),
+                                  ((None, "compile-error: private diagnostic"), "compile-error"),
+                                  ((b"bad", None), "unreadable-bytecode")):
+            with patch.object(rt, "compile_source", side_effect=[(binary, None), failure]):
+                picked = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted)])
+            row = picked["candidates"][0]
+            self.assertNotIn("error", row)
+            self.assertGreater(row["score"], 0)
+            expected = {"reason": category, "failedOptLevel": rt.OPT_LEVELS[1]}
+            self.assertEqual(row["partialCheck"], expected)
+            entry, _ = rt._script_entry(picked)
+            self.assertEqual(entry["selectedPartialCheck"], expected)
+            self.assertEqual(entry["candidates"][0]["partialCheck"], expected)
+            self.assertNotIn("private diagnostic", json.dumps(entry))
+            totals = Counter()
+            rt._tally(totals, picked)
+            self.assertEqual(totals["selectedPartial:" + category], 1)
+
+    def test_partial_check_follows_the_accepted_splice(self):
+        from unittest.mock import patch
+
+        check = rt.check_source
+        warning = {"reason": "compile-timeout", "failedOptLevel": rt.OPT_LEVELS[1]}
+        inputs = [("a", self.inverted), ("b", self.swapped)]
+        for partial in (self.inverted, (FIX / "sample.luau").read_bytes()):
+            def marked(orig, compiler, source, **kwargs):
+                result = check(orig, compiler, source, **kwargs)
+                if source == partial:
+                    result["partialCheck"] = warning
+                return result
+
+            with patch.object(rt, "check_source", side_effect=marked):
+                picked = rt.pick(load("sample.bin"), Path("stub"), inputs, merge=True)
+            entry, body = rt._script_entry(picked)
+            self.assertEqual(body, (FIX / "sample.luau").read_bytes())
+            self.assertEqual(entry.get("selectedPartialCheck"), warning if partial == body else None)
+            self.assertEqual(entry["merged"].get("partialCheck"), entry.get("selectedPartialCheck"))
+
+    def test_failed_or_interrupted_check_does_not_poison_duplicate(self):
+        from unittest.mock import patch
+
+        binary = self.by_source[self.inverted]
+        exact = self.by_source[(FIX / "sample.luau").read_bytes()]
+        for prefix in ([], [(binary, None)]):
+            attempts = prefix + [(None, "compile-timeout"), (exact, None)]
+            with patch.object(rt, "compile_source", side_effect=attempts) as compile_mock:
+                picked = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.inverted)])
+                self.assertEqual(compile_mock.call_count, len(attempts))
+                self.assertEqual(picked["best"], "b")
+                self.assertEqual(picked["bestScore"], 1.0)
 
     def test_identical_candidates_keep_trust_order_without_wins(self):
         for first, second in (("a", "b"), ("b", "a")):
