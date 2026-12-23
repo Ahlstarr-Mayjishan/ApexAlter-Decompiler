@@ -654,6 +654,7 @@ class GameRefIndex:
         self.workspace = self.ref.parent
         self._db: sqlite3.Connection | None = None
         self._meta_cache: dict[str, object] = {}
+        self._id_aliases: dict[str, list[str]] | None = None
         self._full_loaded = False
         self._graph: dict = {}
         self._nodes: dict = {}
@@ -958,41 +959,63 @@ class GameRefIndex:
         return ent[0], ent[1]
 
     def _match_scripts(self, query: str, limit: int = 10) -> list[dict]:
-        q = query.strip().lower()
-        if not q:
+        raw = query.strip()
+        q = raw.lower()
+        if not q or limit <= 0:
             return []
-        if self._db is not None and not self._full_loaded:
-            like = f"%{q}%"
+        use_db = self._db is not None and not self._full_loaded
+        if limit == 1:
+            # Source slices usually already know the script ID.
+            if use_db:
+                row = self._db.execute("SELECT node_json FROM scripts WHERE id = ?", (raw,)).fetchone()
+                if row:
+                    return [json.loads(row[0])]
+            elif raw in self.scripts and raw in self.nodes:
+                return [self.nodes[raw]]
+        if use_db:
+            # SQLite NOCASE is ASCII-only. Index just the mixed-case aliases
+            # once per snapshot, including IDs absent from the logical path.
+            if self._id_aliases is None:
+                aliases = {}
+                for (sid,) in self._db.execute("SELECT id FROM scripts ORDER BY id"):
+                    lower = sid.lower()
+                    if lower != sid:
+                        aliases.setdefault(lower, []).append(sid)
+                self._id_aliases = aliases
+            ids = [raw, q, *self._id_aliases.get(q, ())[:limit]]
+            marks = ",".join("?" for _ in ids)
             rows = self._db.execute(
-                "SELECT id, name_lower, logical_lower, node_json FROM scripts "
-                "WHERE id = ? OR name_lower = ? OR logical_lower LIKE ?",
-                (query.strip(), q, like),
-            ).fetchall()
-            exact, suffix, contains = [], [], []
-            for sid, nm, lp, njson in rows:
-                node = json.loads(njson)
-                if lp == q or sid.lower() == q:
-                    exact.append(node)
-                elif nm == q or lp.endswith("/" + q):
-                    suffix.append(node)
-                elif q in lp:
-                    contains.append(node)
-            return (exact + suffix + contains)[:limit]
-        exact, suffix, contains = [], [], []
-        for sid in self.scripts:
-            node = self.nodes.get(sid)
-            if not node:
+                f"SELECT id, name_lower, logical_lower FROM scripts WHERE id IN ({marks}) "
+                "OR name_lower = ? OR instr(logical_lower, ?) > 0",
+                (*ids, q, q),
+            )
+        else:
+            rows = ((sid, node["name"].lower(), node["logicalPath"].lower())
+                    for sid in self.scripts if (node := self.nodes.get(sid)))
+
+        # Exact ID wins even if a different script's ID differs only in case.
+        buckets = [[], [], [], [], []]
+        for sid, name, path in rows:
+            if sid == raw:
+                rank = 0
+            elif sid.lower() == q:
+                rank = 1
+            elif path == q:
+                rank = 2
+            elif name == q or path.endswith("/" + q):
+                rank = 3
+            elif q in path:
+                rank = 4
+            else:
                 continue
-            lp = node["logicalPath"].lower()
-            nm = node["name"].lower()
-            if lp == q or sid.lower() == q:
-                exact.append(node)
-            elif nm == q or lp.endswith("/" + q):
-                suffix.append(node)
-            elif q in lp:
-                contains.append(node)
-        matches = exact + suffix + contains
-        return matches[:limit]
+            buckets[rank].append(sid)
+        selected = []
+        for bucket in buckets:
+            selected.extend(sorted(bucket)[:limit - len(selected)])
+            if len(selected) == limit:
+                break
+        # Decode only the requested page, even for very broad path matches.
+        return [self._node_lookup(sid) for sid in selected]
 
     def _game_context_summary(self) -> dict | None:
         ctx = self.mechanics.get("gameContext")
@@ -2384,7 +2407,7 @@ class GameRefIndex:
 
         # scripts
         script_paths = {lg(s) for s in script_ids if s}
-        for m in self._match_scripts(q, 8):
+        for m in self._match_scripts(str(query), 8):
             script_paths.add(m["logicalPath"])
             script_ids.add(m["id"])
         for sbk in ("attributes", "tags"):
