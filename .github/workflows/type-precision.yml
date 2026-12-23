@@ -1,0 +1,57 @@
+# Check the polisher's inferred parameter types (--polish --annotate-types) against the types
+# the parameters hold at run time on the bench corpus and Luau's conformance tests
+# (dev/scripts/type_precision.py). Windows, like the release: process.rs is Windows-only.
+name: Type precision
+
+on:
+  push:
+    branches: [claude/type-precision*]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: type-precision-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  precision:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Bench files (master, else PR #9 branch)
+        run: |
+          if [[ ! -d dev/bench ]]; then
+            git fetch -q --depth 1 origin claude/decompiler-bench
+            git checkout -q FETCH_HEAD -- dev/bench
+          fi
+
+      - name: Build the polisher
+        working-directory: dev
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          cargo +1.97.0 build --release --locked --bin potassium-rojo-tui
+
+      - name: Build Luau 0.750
+        run: bash dev/bench/ci/build_tool.sh luau "$RUNNER_TEMP/src" "$RUNNER_TEMP/bin"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Conformance tests from Luau 0.750
+        run: python -I dev/bench/prepare_conformance.py "$RUNNER_TEMP/src/luau" conformance --luau "$RUNNER_TEMP/bin/luau/luau.exe"
+
+      - name: Precision
+        run: |
+          python -I dev/scripts/type_precision.py --polish-bin dev/target/release/potassium-rojo-tui.exe \
+            --luau "$RUNNER_TEMP/bin/luau/luau.exe" --corpus dev/bench/corpus --corpus conformance \
+            --json type-precision.json | tee -a "$GITHUB_STEP_SUMMARY"
