@@ -38,16 +38,20 @@ jobs:
         shell: pwsh
         working-directory: dev
     env:
-      # The runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...); tests that
-      # compare resolved folder paths need the long form.
-      TEMP: ${{ runner.temp }}
-      TMP: ${{ runner.temp }}
       # Pinned so a lint added by a newer clippy cannot fail untouched code; bump on purpose.
       RUST_TOOLCHAIN: "1.97.0"
     steps:
       - name: Keep committed line endings
         working-directory: .
         run: git config --global core.autocrlf false
+
+      # The runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...); tests that
+      # compare resolved folder paths need the long form.
+      - name: Long TEMP path
+        working-directory: .
+        run: |
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
 
       - uses: actions/checkout@v5
         with:
