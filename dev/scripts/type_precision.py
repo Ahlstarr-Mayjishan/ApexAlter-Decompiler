@@ -150,21 +150,30 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", type=Path)
     args = ap.parse_args(argv)
     work = Path(tempfile.mkdtemp(prefix="typeprec_"))
-    files = [f for d in args.corpus for f in sorted(d.glob("*.luau"))]
-    (work / "in").mkdir()
-    for f in files:
-        shutil.copy(f, work / "in" / f"{f.parent.name}__{f.name}")
-    subprocess.run([args.polish_bin, "--polish", str(work / "in"), "--out", str(work / "out"), "--annotate-types"],
-                   check=True, capture_output=True, timeout=600)  # fmt: skip
     totals: Counter = Counter()
+    files = []
+    (work / "in").mkdir()
+    for f in (f for d in args.corpus for f in sorted(d.glob("*.luau"))):
+        try:
+            f.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:  # the polisher reads UTF-8 only
+            totals["notUtf8"] += 1
+            continue
+        files.append(f)
+        shutil.copy(f, work / "in" / f"{f.parent.name}__{f.name}")
+    proc = subprocess.run([args.polish_bin, "--polish", str(work / "in"), "--out", str(work / "out"), "--annotate-types"],
+                          capture_output=True, text=True, timeout=600)  # fmt: skip
+    if proc.returncode != 0:
+        print(proc.stdout, proc.stderr, file=sys.stderr)
+        return 1
     by_type: dict[str, Counter] = {}
     wrong: list[str] = []
     for f in files:
         key = f"{f.parent.name}__{f.name}"
         text = f.read_text("utf-8", errors="surrogateescape")
         polished_path = work / "out" / key
-        if not polished_path.is_file():
-            totals["notPolished"] += 1
+        if not polished_path.is_file():  # the polisher writes only files it changed
+            totals["filesUnchanged"] += 1
             continue
         notes = annotations(polished_path.read_text("utf-8", errors="surrogateescape"))
         totals["annotated"] += sum(len(v) for v in notes.values())
