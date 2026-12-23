@@ -1029,13 +1029,22 @@ def check_source(orig: Chunk, compiler: Path, source: bytes) -> dict:
     return best
 
 
+def _dominates(a: dict, b: dict) -> bool:
+    """``a`` scores at least as high as ``b`` on every function ``b`` has."""
+    if a.get("error"):
+        return False
+    mine = {f["index"]: f["score"] for f in a["functions"]}
+    return all(mine.get(f["index"], 0.0) >= f["score"] for f in b["functions"])
+
+
 def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge: bool = False) -> dict:
     """Score candidates; the best script score wins, ties keep the earlier candidate.
 
     Candidates come in trust order (most reliable decompiler first). A round-trip
     score below exact proves nothing about behaviour, so when no candidate is
     exact the first one that compiles is kept unless another beats it by more
-    than ``TRUST_MARGIN``; the merge then only takes exact functions from others.
+    than ``TRUST_MARGIN``, or scores at least as high on every function; the
+    merge then only takes exact functions from others.
 
     ``functions`` says, for every original function, which candidate matched it
     best and how sure that is. With ``merge`` the best script is also patched
@@ -1051,7 +1060,10 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
     if best is not None and results[best]["score"] < EXACT:
         trusted = next((i for i, r in enumerate(results) if not r.get("error")), best)
         if trusted != best and results[best]["score"] - results[trusted]["score"] <= TRUST_MARGIN:
-            best, picked_by = trusted, "trust"
+            if _dominates(results[best], results[trusted]):
+                picked_by = "dominates"  # at least as close on every function, so trust has nothing to protect
+            else:
+                best, picked_by = trusted, "trust"
     table = function_table(results)
     out = {
         "best": results[best]["candidate"] if best is not None else None,
@@ -1063,27 +1075,7 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
         "candidates": results,
     }
     if merge and best is not None and len(results) > 1:
-        merged = merge_functions(orig, compiler, candidates, results, best, table)
-        if merged.get("noGain"):
-            # A better function that cannot be spliced into the best script may still win when its
-            # own script is the base and the rest is spliced into it. Without an exact candidate the
-            # trusted base stays unless the other base reaches exact.
-            for i, res in enumerate(results):
-                if i == best or res.get("error"):
-                    continue
-                other = merge_functions(orig, compiler, candidates, results, i, table)
-                if (other["swapped"] and other["score"] > merged["score"] + 1e-6
-                        and (picked_by == "score" or other["score"] >= EXACT)):  # fmt: skip
-                    merged = other
-        if os.environ.get("RT_DEBUG") and merged.get("noGain"):  # TEMP diagnosis, removed before review
-            print("RTDEBUG merged", merged["base"], merged["score"], [(n["index"], n["candidate"]) for n in merged["noGain"]], file=sys.stderr)
-            parents = {c: i for i, proto in enumerate(orig.protos) for c in proto.children}
-            for n in merged["noGain"]:
-                print("RTDEBUG parent chain", n["index"], parents.get(n["index"]), "main", orig.main, file=sys.stderr)
-            for i, res in enumerate(results):
-                print("RTDEBUG cand", res["candidate"], res["score"], [(f["index"], f["score"]) for f in res["functions"]], file=sys.stderr)
-                print("RTDEBUG source", res["candidate"], "<<<\n" + candidates[i][1].decode("utf-8", "replace")[:7000] + "\n>>>", file=sys.stderr)
-        out["merged"] = merged
+        out["merged"] = merge_functions(orig, compiler, candidates, results, best, table)
     return out
 
 
@@ -1418,8 +1410,6 @@ def merge_functions(
     swapped: Counter = Counter()
     skipped: Counter = Counter()  # why a better function was not swapped in
     no_gain: list[dict] = []  # what happened when a better function did not raise the score
-    parents = {c: i for i, proto in enumerate(orig.protos) for c in proto.children}
-    swapped_parent = 0  # swaps that took the enclosing function along with a better child
     tried = 0
     if base is None:
         skipped["baseLayout"] += 1
@@ -1456,28 +1446,10 @@ def merge_functions(
                 skipped["compileError"] += 1
                 continue
             if res["score"] <= current["score"] + 1e-6:
-                # A closure's captures are decided in its parent, so a better child can be worth
-                # nothing inside the base's parent. Take the nearest enclosing function from the
-                # same decompiler instead (it carries the child along), if that raises the score.
-                found, seen_up = None, {index}
-                p = parents.get(index)
-                while p is not None and p != orig.main and p not in seen_up and tried < MERGE_MAX_TRIES:
-                    seen_up.add(p)
-                    up = _splice(base, alts[ci], p)
-                    if up is not None:
-                        tried += 1
-                        up_res = check_source(orig, compiler, up.encode("utf-8"))
-                        if not up_res.get("error") and up_res["score"] > current["score"] + 1e-6:
-                            found = (up, up_res)
-                            break
-                    p = parents.get(p)
-                if found is None:
-                    skipped["noGain"] += 1
-                    if len(no_gain) < 20:
-                        no_gain.append(_no_gain_note(index, results[ci], current, res, base, alts[ci]))
-                    continue
-                text, res = found
-                swapped_parent += 1
+                skipped["noGain"] += 1
+                if len(no_gain) < 20:
+                    no_gain.append(_no_gain_note(index, results[ci], current, res, base, alts[ci]))
+                continue
             new_base = _layout(orig, compiler, text.encode("utf-8"))
             if new_base is None:
                 skipped["relayout"] += 1
@@ -1491,7 +1463,6 @@ def merge_functions(
         "base": results[best]["candidate"],
         "swapped": dict(swapped),
         "tried": tried,
-        **({"withParent": swapped_parent} if swapped_parent else {}),
         "skipped": dict(skipped),
         **({"noGain": no_gain} if no_gain else {}),
         "counts": current["counts"],
