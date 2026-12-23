@@ -2131,20 +2131,24 @@ class GameRefIndex:
             })
         return {"total": len(packets), "returned": len(rows), "note": self._meta("packetNote", ""), "packets": rows}
 
-    def get_anti_cheat_map(self, category: str = "", side: str = "", query: str = "", limit: int = 40) -> dict:
+    def get_anti_cheat_map(self, category: str = "", side: str = "", query: str = "", limit: int = 40, tier: str = "") -> dict:
         """Client/server integrity checks (Kick, property watchers, Heartbeat watchdogs, hook traps, nonces)."""
         table = self._meta("antiCheat", {}) or {}
         findings = table.get("findings") or []
         cat, sd, q = category.strip().lower(), side.strip().lower(), query.strip().lower()
+        tr = tier.strip().lower()
         lim = max(1, min(int(limit), 120))
         if cat:
             findings = [f for f in findings if f.get("category") == cat]
         if sd:
             findings = [f for f in findings if f.get("side") == sd]
+        if tr:
+            findings = [f for f in findings if f.get("tier", "weak") == tr]
         if q:
             findings = [f for f in findings if q in f.get("evidence", "").lower() or q in self._logical(f.get("script", "")).lower()]
         rows = [
-            {"category": f["category"], "side": f["side"], "script": self._logical(f["script"]), "line": f["line"], "evidence": f["evidence"]}
+            {"category": f["category"], "side": f["side"], "script": self._logical(f["script"]), "line": f["line"], "evidence": f["evidence"],
+             "tier": f.get("tier", "weak")}
             for f in findings[:lim]
         ]
         return {

@@ -2310,6 +2310,10 @@ return Sched
         ac = idx.get_anti_cheat_map("kick", "client")
         self.assertEqual(ac["returned"], 1)
         self.assertTrue(ac["findings"][0]["script"].endswith("Guard"))
+        self.assertEqual(ac["findings"][0]["tier"], "enforce")
+        self.assertEqual(idx.get_anti_cheat_map(tier="enforce")["returned"], 1)
+        self.assertEqual(idx.get_anti_cheat_map(tier="detect")["returned"], 1)
+        self.assertEqual(mcp_mod._dispatch_tool(idx, "get_anti_cheat_map", {"tier": "weak"})["total"], 0)
         self.assertFalse(idx._full_loaded, "packet/anti-cheat tools must not load graph.json")
         names = [t["name"] for t in mcp_mod.MCP_TOOLS]
         self.assertEqual(len(names), len(set(names)))
@@ -3935,6 +3939,45 @@ class Wave20PrivacyTests(unittest.TestCase):
         self.assertIn("`screen-space-magnitude`: 2", text)
         self.assertIn("`traceback-only-hook`: 1", text)
         self.assertLessEqual(len(text.encode("utf-8")), ref.PAGE_BYTES)
+
+    def test_anti_cheat_confidence_tiers_and_bounded_preview(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.anticheat import build_anti_cheat_map, render_anti_cheat_markdown
+
+        def node(index, source, cls="LocalScript"):
+            name = f"Guard_{index}"
+            root = "ServerScriptService" if cls == "Script" else "StarterGui"
+            return NS(id=name, logical=f"{root}/{name}", segments=(root, name), missing=False, text=source, cls=cls)
+
+        scripts = [node(i, f"local cooldown = {i}", "Script") for i in range(500)]
+        scripts.extend([
+            node("kick", "player:Kick('integrity')"),
+            node("speed", "if hum.WalkSpeed > 30 then end"),
+            node("ban", "Players:BanAsync(config)", "Script"),
+            node("report", "player:Kick('x')\nremotes.ReportCheater:FireServer(reason)"),
+            node("chat", "remotes.ReportPlayer:FireServer(reason)"),
+            node("crash", "while true do\nend"),
+        ])
+        names = {script.id: script.logical for script in scripts}
+        table = build_anti_cheat_map(NS(scripts=scripts))
+        tiers = {finding["script"]: finding["tier"] for finding in table["findings"]}
+        self.assertEqual(tiers["Guard_speed"], "detect")
+        self.assertEqual(tiers["Guard_0"], "weak")
+        self.assertNotIn("enforcement-remote", {f["category"] for f in table["findings"] if f["script"] == "Guard_chat"})
+        for kind in ("kick", "ban", "report", "crash"):
+            self.assertEqual(tiers[f"Guard_{kind}"], "enforce")
+
+        page = render_anti_cheat_markdown(table, names.__getitem__)
+        self.assertIn("506 finding(s) kept (enforce: 5, detect: 1, weak: 500)", page)
+        enforce, detect, weak = (page.index(f"## {tier}\n") for tier in ("enforce", "detect", "weak"))
+        self.assertLess(enforce, detect)
+        self.assertLess(detect, weak)
+        self.assertIn("500 weak finding(s)", page[weak:])
+        self.assertEqual(page[weak:].count("\n- `rate-limit`"), 5)
+        self.assertLessEqual(len(page.encode("utf-8")), ref.PAGE_BYTES)
+        repeated = build_anti_cheat_map(NS(scripts=list(reversed(scripts))))
+        self.assertEqual(repeated, table)
+        self.assertEqual(render_anti_cheat_markdown(repeated, names.__getitem__), page)
 
     def test_ui_button_short_paths(self):
         from potassium_ref_pkg.render import _button_list

@@ -280,6 +280,7 @@ _ALL_TOOLS = [
                 "side": {"type": "string", "description": "client | server | shared", "default": ""},
                 "query": {"type": "string", "description": "Optional evidence or script path substring.", "default": ""},
                 "limit": {"type": "integer", "description": "Max findings (default 40, max 120).", "default": 40},
+                "tier": {"type": "string", "description": "enforce | detect | weak", "default": ""},
             },
         },
     },
@@ -834,7 +835,8 @@ def _dispatch_legacy(index: GameRefIndex, name: str, args: dict) -> dict:
         return index.get_packet_protocol(str(args.get("query", "")), str(args.get("direction", "")), int(args.get("limit", 30)))
     if name == "get_anti_cheat_map":
         return index.get_anti_cheat_map(
-            str(args.get("category", "")), str(args.get("side", "")), str(args.get("query", "")), int(args.get("limit", 40))
+            str(args.get("category", "")), str(args.get("side", "")), str(args.get("query", "")), int(args.get("limit", 40)),
+            str(args.get("tier", "")),
         )
     if name == "get_feature_brief":
         return index.get_feature_brief(str(args.get("query", "")), int(args.get("budget_bytes", 8000)))
