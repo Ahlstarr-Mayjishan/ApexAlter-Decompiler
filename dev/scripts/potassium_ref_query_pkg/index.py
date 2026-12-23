@@ -582,10 +582,69 @@ def _budget_strings(node, cap, protected=None):
     return n
 
 
-def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES) -> dict:
-    """Shrink `data` to <= budget_bytes by value: longest nested lists first, then long strings, then entry lists.
+# Name-like fields used to rank list items against the caller's query when a reply must be trimmed.
+_RELEVANCE_NAME_KEYS = frozenset({
+    "name", "key", "logicalPath", "scriptPath", "screenGui", "property", "remote", "event", "label",
+})
+_OMITTED_NAMES_PER_LIST = 12
+_OMITTED_NAMES_TOTAL = 40
+_FETCH_HINT = "Items listed in omittedNames were cut; call again with query=<name> to get one in full (narrow queries keep exact matches)."
 
-    Top-level scalars/summary fields are never touched. Adds `truncated: true` and `omitted` (path -> items dropped).
+
+def _is_exact(name: str, q: str) -> bool:
+    n = name.lower()
+    return n == q or n.endswith("/" + q) or n.endswith("." + q)
+
+
+def _relevance(item, q: str) -> int:
+    """3 = the query names this item (or something inside it), 2 = a name contains it, 1 = it appears anywhere, 0 = absent."""
+    if not q:
+        return 0
+    if isinstance(item, str):
+        return 3 if _is_exact(item, q) else (2 if q in item.lower() else 0)
+    if not isinstance(item, (dict, list)):
+        return 0
+    best = 0
+    if isinstance(item, dict):
+        for k, v in item.items():
+            if k in _RELEVANCE_NAME_KEYS and isinstance(v, str):
+                if _is_exact(v, q):
+                    return 3
+                if q in v.lower():
+                    best = 2
+    stack = [v for v in (item.values() if isinstance(item, dict) else item) if isinstance(v, (dict, list))]
+    while stack:  # a container that holds the named thing is as relevant as the thing
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if k in _RELEVANCE_NAME_KEYS and isinstance(v, str) and _is_exact(v, q):
+                    return 3
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        else:
+            stack.extend(v for v in cur if isinstance(v, (dict, list)))
+    if best:
+        return best
+    return 1 if q in json.dumps(item, ensure_ascii=False).lower() else 0
+
+
+def _item_label(item) -> str | None:
+    """Short refetch name of a list item: its name field, last path segment only (query matches substrings)."""
+    if isinstance(item, dict):
+        item = next((item[k] for k in ("name", "key", "logicalPath", "screenGui", "property", "remote", "event", "scriptPath", "label")
+                     if isinstance(item.get(k), str) and item[k]), None)
+    if not isinstance(item, str) or not item:
+        return None
+    return item.rsplit("/", 1)[-1][:60] or item[:60]
+
+
+def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES, query: str = "") -> dict:
+    """Shrink `data` to <= budget_bytes by value: nested lists first, then long strings, then entry lists.
+
+    With a query, the list items least relevant to it go first (`_relevance`); items the query names are never
+    dropped. Without one, the longest list loses its tail first. Kept items keep their order. Top-level
+    scalars/summary fields are never touched. Adds `truncated: true`, `omitted` (path -> items dropped) and
+    `omittedNames` (path -> names of dropped top-level items, refetchable with query=<name>).
     Returns `data` unchanged when it already fits. Deterministic."""
     import copy
     budget = clamp_budget_bytes(budget_bytes)
@@ -593,14 +652,26 @@ def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES) -> dict:
         return data
     out = copy.deepcopy(data)
     original = _jb(data)
+    q = str(query or "").strip().lower()
     omitted: dict = {}
+    cut_items: dict = {}  # top-level list path -> [(relevance, label)] of dropped items
     strings_cut = 0
+    scores: dict = {}
+    dropped: list = []  # keeps dropped items alive so their id() is not reused by the score cache
 
     def size() -> int:
         return _jb(out)
 
+    names_reserve = min(400, budget // 12)
+
     def target() -> int:
-        return budget - 80 - 36 * len(omitted)
+        return budget - 80 - 36 * len(omitted) - (names_reserve if cut_items else 0)
+
+    def score(item) -> int:
+        key = id(item)
+        if key not in scores:
+            scores[key] = _relevance(item, q)
+        return scores[key]
 
     def cut_lists(floor: int, inner_only: bool) -> None:
         while size() > target():
@@ -610,14 +681,28 @@ def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES) -> dict:
             for lst, path, inner in cands:
                 if len(lst) <= floor or (inner_only and not inner):
                     continue
-                if best is None or len(lst) > len(best[0]) or (len(lst) == len(best[0]) and path < best[1]):
-                    best = (lst, path)
+                low = min((score(it) for it in lst), default=3) if q else 0
+                if low >= 3:
+                    continue  # every item is named by the query
+                rank = (low, -len(lst), path)
+                if best is None or rank < best[0]:
+                    best = (rank, lst, path, inner)
             if best is None:
                 return
-            lst, path = best
-            keep = max(floor, len(lst) - max(1, len(lst) // 3))
-            omitted[path] = omitted.get(path, 0) + len(lst) - keep
-            del lst[keep:]
+            (low, _, _), lst, path, inner = best
+            want = min(len(lst) - floor, max(1, len(lst) // 3))
+            # Drop the lowest-scoring items, latest first, never one the query names; without a query this is
+            # the plain tail cut.
+            order = range(len(lst) - 1, -1, -1)
+            pick = sorted((i for i in order if score(lst[i]) < 3), key=lambda i: (score(lst[i]), -i))[:want] if q else list(order)[:want]
+            gone = [lst[i] for i in sorted(pick)]
+            for i in sorted(pick, reverse=True):
+                del lst[i]
+            dropped.extend(gone)
+            omitted[path] = omitted.get(path, 0) + len(gone)
+            if not inner:
+                labels = [(score(it), _item_label(it)) for it in gone]
+                cut_items.setdefault(path, []).extend(t for t in labels if t[1] is not None)
 
     ladder = ((8, None), (8, 300), (4, 300), (4, 120), (2, 120), (1, 80))
     for floor, cap in ladder:
@@ -629,6 +714,19 @@ def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES) -> dict:
     cut_lists(1, False)
     out["truncated"] = True
     out["omitted"] = dict(sorted(omitted.items()))
+    # Name the cut items, most relevant first, in the room reserved for them (never past the budget).
+    names: dict = {}
+    room = budget - _jb(out) - len(_FETCH_HINT) - 60
+    for path in sorted(cut_items):
+        for _, label in sorted(set(cut_items[path]), key=lambda t: (-t[0], t[1]))[:_OMITTED_NAMES_PER_LIST]:
+            cost = len(json.dumps(label, ensure_ascii=False).encode("utf-8")) + 1 + (len(path) + 6 if path not in names else 0)
+            if cost > room or sum(map(len, names.values())) >= _OMITTED_NAMES_TOTAL:
+                break
+            names.setdefault(path, []).append(label)
+            room -= cost
+    if names:
+        out["omittedNames"] = names
+        out["fetchHint"] = _FETCH_HINT
     if strings_cut:
         out["stringsShortened"] = strings_cut
     out["budgetBytes"] = budget
@@ -1252,8 +1350,11 @@ class GameRefIndex:
             return self._with_overlay(self._untyped_protocol(query, hits, limit, live_any))
         exact = bool(q) and any(h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q) for h in hits)
         cap = PROTOCOL_DETAIL_CAP if (len(hits) == 1 or exact) else PROTOCOL_LIST_CAP
-        if exact:
-            hits = [h for h in hits if h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q)] + [h for h in hits if not (h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q))]
+        if q:  # remotes the query names (exact, then path) come before remotes that only carry a matching command
+            def tier(h):
+                lp = h["logicalPath"].lower()
+                return 0 if (lp == q or lp.endswith("/" + q)) else (1 if q in lp else 2)
+            hits = sorted(hits, key=tier)
         matches = []
         for p in hits[:limit]:
             item = dict(p)
@@ -1891,18 +1992,18 @@ class GameRefIndex:
         def _match(items):
             if not q:
                 return items[:lim]
-            out = []
+            keyed, by_script = [], []  # keys the query names come before keys that only a matching script touches
             for item in items:
                 if q in item["key"].lower():
-                    out.append(item)
+                    keyed.append(item)
                     continue
                 if any(
                     q in x.get("logicalPath", "").lower()
                     for bucket in ("writers", "readers", "listeners")
                     for x in item.get(bucket, [])
                 ):
-                    out.append(item)
-            return out[:lim]
+                    by_script.append(item)
+            return (keyed + by_script)[:lim]
 
         attrs = _match(sbus.get("attributes") or [])
         tags = _match(sbus.get("tags") or [])
