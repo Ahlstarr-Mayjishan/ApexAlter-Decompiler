@@ -1129,6 +1129,13 @@ class Rewrites(unittest.TestCase):
         # the declaration must open the same block
         self.assertEqual([k for k, _ in rt._rewrites(["do", "\tlocal x", "end", "x = 1"], 3) if k == "declare"], [])
 
+    def test_rewrites_split_a_local_declared_in_an_outer_block(self):
+        lines = ["local v", "if t then", "\tv = t.x", "end"]
+        self.assertIn("local v\nif t then\n\tlocal v = t.x\nend", [t for k, t in rt._rewrites(lines, 2) if k == "shadow"])
+        self.assertIn("if t then\n\tv = t.x\nend", [t for k, t in rt._rewrites(lines, 0) if k == "drop"])
+        # a declaration in a block that has closed is not an outer one
+        self.assertEqual([k for k, _ in rt._rewrites(["do", "\tlocal v", "end", "if t then", "\tv = 1", "end"], 4)], [])
+
     def test_rewrites_join_runs_and_inline_aliases(self):
         lines = ["Y = nil", "F = nil", "f = nil", "print(Y)"]
         kinds = dict(rt._rewrites(lines, 0))
@@ -1289,6 +1296,19 @@ class WithCompiler(unittest.TestCase):
         cand = b'local mode = ...\nlocal root\nlocal base\nif mode then\n\troot = "a"\nelse\n\troot = "b"\nend\n' \
             b'if mode then\n\tbase = mode .. "/"\nelse\n\tbase = "x"\nend\n' \
             b'local function path(name)\n\treturn base .. root .. name\nend\nprint(path("f"))\n'
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        fixed = rt.repair(orig, COMPILER, cand, rt.check_source(orig, COMPILER, cand))
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"hoist": 2})
+
+    def test_repair_splits_locals_that_shared_a_register(self):
+        # two block locals the decompiler wrote as one variable declared at the top
+        orig_src = b"local t = ...\nif t then\n\tlocal a = t.x\n\tprint(function() return a end)\nend\n" \
+            b"if not t then\n\tlocal b = 2\n\tprint(function() return b end)\nend\n"
+        cand = b"local t = ...\nlocal v\nif t then\n\tv = t.x\n\tprint(function() return v end)\nend\n" \
+            b"if not t then\n\tv = 2\n\tprint(function() return v end)\nend\n"
         binary, err = rt.compile_source(COMPILER, orig_src, 1)
         self.assertIsNone(err)
         orig = rt.parse(binary, roblox_encoded=False)

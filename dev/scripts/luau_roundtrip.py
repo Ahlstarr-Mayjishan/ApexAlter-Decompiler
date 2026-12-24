@@ -1916,16 +1916,23 @@ def _rewrites(lines: list[str], a: int):
             rest = [line[:start] + name + line[end:]]
         body = [f"{indent}local {name} = {literal}", *(f"{indent}{name} {op}= {x}" for op, x in steps)]
         yield f"unfold{n}", "\n".join(lines[:a] + body + rest + lines[a + 1 :])
+    bare = re.fullmatch(r"\s*local\s+[A-Za-z_]\w*\s*;?\s*", lines[a])
+    if bare:
+        # left unused once every value moved into a local of its own
+        yield "drop", "\n".join(lines[:a] + lines[a + 1 :])
     first = _assignment(lines[a])
     if not first:
         return
     # `local x` ... `x = f()` for `local x = f()`
     if not first[0] and len(first[1]) == 1 and len(first[2]) == 1 and re.fullmatch(r"[A-Za-z_]\w*", first[1][0].strip()):
         name = first[1][0].strip()
+        new = lines[a].replace(name, f"local {name}", 1)
         k = _bare_local(lines, a, lines[a][: len(lines[a]) - len(lines[a].lstrip())], name)
         if k is not None:
-            new = lines[a].replace(name, f"local {name}", 1)
             yield "declare", "\n".join(lines[:k] + lines[k + 1 : a] + [new] + lines[a + 1 :])
+        elif _outer_local(lines, a, name) is not None:
+            # two locals that shared a register, written as one variable declared at the top
+            yield "shadow", "\n".join(lines[:a] + [new] + lines[a + 1 :])
     # a run of single assignments: `Y = nil`, `F = nil`, `f = nil` -> `Y, F, f = nil, nil, nil`
     run = [first]
     while len(run) < REPAIR_MAX_JOIN and a + len(run) < len(lines):
@@ -1956,7 +1963,23 @@ def _rewrites(lines: list[str], a: int):
             yield "inline", "\n".join(lines[:a] + [_substitute(rest, name, value)])
 
 
-_HOISTS = ("ifvalue", "declare")
+_HOISTS = ("ifvalue", "declare", "shadow", "drop")
+
+
+def _outer_local(lines: list[str], a: int, name: str) -> int | None:
+    """Line of a bare ``local name`` in a block that encloses line ``a``, if any."""
+    line = lines[a]
+    depth = len(line) - len(line.lstrip())
+    for k in range(a - 1, -1, -1):
+        text = lines[k]
+        if not text.strip():
+            continue
+        d = len(text) - len(text.lstrip())
+        if d < depth:
+            depth = d  # stepped out to the enclosing block
+        if d == depth and re.fullmatch(rf"\s*local\s+{re.escape(name)}\s*;?\s*", text):
+            return k
+    return None
 
 
 def _hoist_pass(orig: Chunk, compiler: Path, text: str, current: dict, level: int) -> tuple[str, dict, int, int]:
@@ -1967,29 +1990,30 @@ def _hoist_pass(orig: Chunk, compiler: Path, text: str, current: dict, level: in
     and the whole pass is kept only if it ends with more exact functions (see ``repair``).
     Returns (text, result, moves kept, compiles).
     """
-    lines, a, moved, tried, best = text.split("\n"), 0, 0, 0, current
+    lines, moved, tried, best = text.split("\n"), 0, 0, current
     start = {f["index"]: f["score"] for f in current["functions"]}
-    while a < len(lines) and tried < REPAIR_MAX_TRIES:
-        for kind, cand_text in _rewrites(lines, a):
-            if kind not in _HOISTS:
-                continue
-            tried += 1
-            binary, _ = compile_source(compiler, cand_text.encode("utf-8"), level)
-            if binary is None:
-                continue
-            try:
-                res = compare(orig, parse(binary, roblox_encoded=False))
-            except DecodeError:
-                continue
-            was = {f["index"]: f["score"] for f in best["functions"]}
-            if all(f["score"] >= was.get(f["index"], 0.0) - 1e-9 for f in res["functions"]) and any(
-                f["score"] > was.get(f["index"], 0.0) + 1e-9 for f in res["functions"]
-            ):
-                res["optLevel"] = level
-                lines, best, moved = cand_text.split("\n"), res, moved + 1
-                a = max(a - 2, -1)
-                break
-        a += 1
+    for a in (0, 0):  # a second sweep drops declarations the first one left unused
+        while a < len(lines) and tried < REPAIR_MAX_TRIES:
+            for kind, cand_text in _rewrites(lines, a):
+                if kind not in _HOISTS:
+                    continue
+                tried += 1
+                binary, _ = compile_source(compiler, cand_text.encode("utf-8"), level)
+                if binary is None:
+                    continue
+                try:
+                    res = compare(orig, parse(binary, roblox_encoded=False))
+                except DecodeError:
+                    continue
+                was = {f["index"]: f["score"] for f in best["functions"]}
+                if all(f["score"] >= was.get(f["index"], 0.0) - 1e-9 for f in res["functions"]) and any(
+                    f["score"] > was.get(f["index"], 0.0) + 1e-9 for f in res["functions"]
+                ):
+                    res["optLevel"] = level
+                    lines, best, moved = cand_text.split("\n"), res, moved + 1
+                    a = max(a - 2, -1)
+                    break
+            a += 1
     exact = sum(f["score"] >= EXACT for f in best["functions"])
     if moved and exact > sum(v >= EXACT for v in start.values()):
         return "\n".join(lines), best, moved, tried
@@ -2002,8 +2026,9 @@ def repair(orig: Chunk, compiler: Path, source: bytes, current: dict) -> dict:
     tried = 0
     kept: Counter = Counter()
     level = current.get("optLevel", OPT_LEVELS[0])
+    hoist_tries = 0  # the hoist pass has a budget of its own, so the rewrites below keep theirs
     if any(f["score"] < EXACT for f in current["functions"]):
-        text, current, moved, tried = _hoist_pass(orig, compiler, text, current, level)
+        text, current, moved, hoist_tries = _hoist_pass(orig, compiler, text, current, level)
         if moved:
             kept["hoist"] += moved
     failed: set[tuple] = set()  # a rewrite that did not help is not tried again on the same lines
@@ -2049,7 +2074,7 @@ def repair(orig: Chunk, compiler: Path, source: bytes, current: dict) -> dict:
             break
         kind, text, current = better
         kept[kind.rstrip("0123456789")] += 1
-    return {"kept": dict(kept), "tried": tried, "score": current["score"], "functions": current["functions"],
+    return {"kept": dict(kept), "tried": tried + hoist_tries, "score": current["score"], "functions": current["functions"],
             "counts": current["counts"], "source": text.encode("utf-8") if kept else None}  # fmt: skip
 
 
