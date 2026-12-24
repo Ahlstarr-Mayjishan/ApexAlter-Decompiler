@@ -1001,7 +1001,16 @@ def compare(orig: Chunk, cand: Chunk) -> dict:
             walk(o_child, c_child, depth + 1)
 
     walk(orig.main, cand.main, 0)
-    for i in range(len(orig.protos)):  # protos not reachable from main still count
+    # Functions no closure reaches (bodies the compiler inlined at -O2, or closures in dead code
+    # it dropped) still count. A decompiler can keep them in dead code (`if false then ... end`),
+    # which compiles to the same unreached functions, so pair them with the candidate's own.
+    cand_seen = {f["candidateIndex"] for f in functions if f.get("candidateIndex") is not None}
+    left = [i for i in range(len(orig.protos)) if i not in seen]
+    spare = [j for j in range(len(cand.protos)) if j not in cand_seen and j != cand.main]
+    for oi, ci in _align(left, spare, orig, cand) if left and spare else ((i, None) for i in left):
+        if oi not in seen:
+            walk(oi, ci, 0)
+    for i in range(len(orig.protos)):
         if i not in seen:
             walk(i, None, 0)
     weight = sum(f["weight"] for f in functions) or 1
