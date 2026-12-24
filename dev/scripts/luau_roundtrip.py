@@ -244,6 +244,9 @@ class Proto:
     flow: list[str] = field(default_factory=list)
     unproven: list[str] = field(default_factory=list)  # why flow cannot prove this function exact
     upvalue_names: list[str] = field(default_factory=list)  # only with -g2 debug info
+    # no NEWCLOSURE/DUPCLOSURE creates it: the compiler inlined every call (-O2) or dropped the code
+    # that would create it as dead, and kept the body, so the bytecode gives no place to put it
+    uncreated: bool = False
 
 
 @dataclass
@@ -412,6 +415,8 @@ def parse(data: bytes, roblox_encoded: bool | None = None) -> Chunk:
     for p in protos:
         p.tokens, p.flow = _tokens(p, chunk.decode_key, protos, captures)
     _resolve_upvalues(protos, captures)
+    for p in protos:
+        p.uncreated = p.index != main and p.index not in captures
     return chunk
 
 
@@ -982,6 +987,8 @@ def compare(orig: Chunk, cand: Chunk) -> dict:
             "line": op.line,
             "weight": max(1, len(op.tokens)),
         }
+        if op.uncreated:
+            record["uncreated"] = True
         if ci is None:
             record.update(score=0.0, candidateLine=None, reason="missing-in-candidate")
             functions.append(record)
@@ -1266,7 +1273,7 @@ def function_table(results: list[dict]) -> list[dict]:
     scores: dict[int, list[tuple[float, int]]] = {}
     for ci, res in enumerate(results):
         for f in res["functions"]:
-            rows.setdefault(f["index"], {k: f.get(k) for k in ("index", "name", "line", "weight")})
+            rows.setdefault(f["index"], {k: f.get(k) for k in ("index", "name", "line", "weight", "uncreated") if k in f})
             scores.setdefault(f["index"], []).append((f["score"], -ci))
     table = []
     for index in sorted(rows):
@@ -1657,6 +1664,8 @@ def _token_kind(token: str) -> str:
 def difference_kind(op: Proto, cp: Proto | None) -> tuple[str, str]:
     """(group, example) for why a recompiled function differs from the original."""
     if cp is None:
+        if op.uncreated:
+            return "never created: inlined or dead code (no closure makes it)", ""
         return "missing in the candidate", ""
     leaked = undeclared_locals(op.tokens, cp.tokens)
     if leaked:  # first: it also shows up as a lost upvalue, but this is the cause
@@ -1774,6 +1783,8 @@ def _tally(totals: Counter, result: dict) -> None:
             totals["fn:onlyExact:" + row["exactBy"][0]] += 1
         if not row["exactBy"]:
             totals["fn:noneExact"] += 1
+            if row.get("uncreated"):
+                totals["fn:noneExactUncreated"] += 1  # kept by the compiler but never created: nothing to decompile it from
         if row["score"] < DIFFERS:
             totals["fn:allFar"] += 1
     for cand in result["candidates"]:

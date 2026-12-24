@@ -1209,6 +1209,18 @@ class CompileLaunchErrors(unittest.TestCase):
 
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
+    def test_functions_the_compiler_never_creates_are_marked(self):
+        src = b"local a\n(function(x) a = x end)(23)\nlocal f = function(y) return y end\nprint(a, f(1))\n"
+        for level, uncreated in ((1, []), (2, [0])):
+            binary, err = rt.compile_source(COMPILER, src, level)
+            self.assertIsNone(err)
+            chunk = rt.parse(binary, roblox_encoded=False)
+            got = [i for i, p in enumerate(chunk.protos) if p.uncreated]
+            self.assertEqual(got, uncreated, level)
+            missing = rt.compare(chunk, rt.parse(rt.compile_source(COMPILER, b"local a\na = 23\nprint(a, (function(y) return y end)(1))\n", level)[0], roblox_encoded=False))
+            if uncreated:
+                self.assertTrue(next(f for f in missing["functions"] if f["index"] == 0).get("uncreated"))
+
     def test_benchmark_real_scorer_coverage(self):
         from types import SimpleNamespace
         from unittest.mock import patch
