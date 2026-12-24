@@ -28,6 +28,7 @@ import importlib.util
 import itertools
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -349,6 +350,10 @@ def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> 
           f"all below 0.6 {totals.get('fn:allFar', 0)}, scripts improved by swaps "
           f"{totals.get('merged:improvedScripts', 0)}, functions swapped in {totals.get('merged:functionsSwapped', 0)}, "
           f"scripts with no exact output kept with the first (trusted) decompiler {totals.get('pick:trust', 0)}")  # fmt: skip
+    kept = ", ".join(f"{k.split(':')[-1]} {v}" for k, v in sorted(totals.items()) if k.startswith("merged:repair:"))
+    if kept:
+        fn += (f", scripts repaired {totals.get('merged:repairedScripts', 0)} (rewrites kept: {kept}; functions no "
+               f"decompiler got right that the repaired ensemble gets right: {totals.get('fn:noneExactRepaired', 0)})")
     why = ", ".join(f"{k.split(':')[-1]} {v}" for k, v in sorted(totals.items()) if k.startswith("merged:skipped:"))
     if why:
         fn += f"\n\nbetter functions not swapped in, by reason: {why}"
@@ -388,6 +393,8 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
     kinds = Counter()
     examples: dict[str, str] = {}
     excerpts: dict[str, list[list[str]]] = {}  # group -> a few (original, closest output) excerpts
+    unmatched_lines: list[str] = []  # one line per function no output matches
+    fixed = 0  # functions no output matches that a verified rewrite made exact
     misbehave_count = 0
     misbehave_lines = []
     no_gain_kinds = Counter()
@@ -447,7 +454,9 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
             for f in c["functions"]:
                 if f["score"] > closest.get(f["index"], (-1.0, ""))[0]:
                     closest[f["index"]] = (f["score"], c["candidate"])
-        unmatched = {i: n for i, (sc, n) in closest.items() if sc < rt.EXACT}
+        repaired = {f["index"] for f in merged.get("functions") or () if f["score"] >= rt.EXACT}
+        fixed += sum(1 for i, (sc, _) in closest.items() if sc < rt.EXACT and i in repaired)
+        unmatched = {i: n for i, (sc, n) in closest.items() if sc < rt.EXACT and i not in repaired}
         chunks = {}
         for index, name in unmatched.items():
             if name not in sources:
@@ -466,7 +475,8 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
             kind, example = rt.difference_kind(orig.protos[index], cand.protos[ci] if ci is not None else None)
             kinds[kind] += 1
             examples.setdefault(kind, f"{stem} #{index} ({name}): {example}")
-            if originals and stem in originals and len(excerpts.setdefault(kind, [])) < 2:
+            unmatched_lines.append(f"- {stem} #{index} line {orig.protos[index].line}: {name} {closest[index][0]:.3f}, {kind}")
+            if originals and stem in originals and (len(excerpts.setdefault(kind, [])) < 2 or os.environ.get("RT_DIAG_ALL")):
                 excerpts[kind].append([
                     f"{stem} #{index} line {orig.protos[index].line} / {name} line {f.get('candidateLine')}: {example}",
                     *_excerpt(originals[stem].read_text("utf-8", "replace"), orig.protos[index].line),
@@ -481,16 +491,18 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
     out.append(f"**Better functions that did not raise the score** ({sum(no_gain_kinds.values())}): "
                + ", ".join(f"{k} {v}" for k, v in no_gain_kinds.most_common()))  # fmt: skip
     out += no_gain_lines + [""]
-    out.append(f"**Functions no output matches** ({sum(kinds.values())}), by first difference in the closest output:")
+    out.append(f"**Functions no output matches** ({sum(kinds.values())}; {fixed} more were made exact by verified rewrites), "
+               "by first difference in the closest output:")
     for kind, n in kinds.most_common(25):
         out.append(f"- {n} x {kind}" + (f" e.g. {examples[kind]}" if examples.get(kind) else ""))
-    for kind, _ in kinds.most_common(4):
+    out += ["", "All of them (case, function, first line, closest output and its score, first difference):", *sorted(unmatched_lines)]
+    for kind, _ in kinds.most_common(None if os.environ.get("RT_DIAG_ALL") else 4):
         for ex in excerpts.get(kind, []):
             out += ["", f"{kind}:", "```lua", *ex, "```"]
     return "\n".join(out) + "\n"
 
 
-def _excerpt(text: str, line: int | None, size: int = 14) -> list[str]:
+def _excerpt(text: str, line: int | None, size: int = 24 if os.environ.get("RT_DIAG_ALL") else 14) -> list[str]:
     if not line:
         return ["(no line)"]
     lines = text.splitlines()

@@ -1103,6 +1103,31 @@ class UndeclaredLocals(unittest.TestCase):
         self.assertEqual(rt.undeclared_locals(orig, orig), [])
 
 
+class Rewrites(unittest.TestCase):
+    def test_assignment_splits_targets_and_values_at_the_top_level(self):
+        self.assertEqual(rt._assignment("\tself.x += p;"), (False, ["self.x"], ["self.x + (p)"]))
+        self.assertEqual(rt._assignment("local a, b = f(x, y), {1, 2}"), (True, ["a", "b"], ["f(x, y)", "{1, 2}"]))
+        for line in ("if a then b = 1 end", "local function f() end", "x = function()", "return a", "f(x)", "a == b"):
+            self.assertIsNone(rt._assignment(line), line)
+
+    def test_folded_chains_are_left_deep_from_a_literal(self):
+        chains = list(rt._folded_chains("print(((10 - 3) * 2 / 7) ^ 3 % 5)"))
+        self.assertIn(("10", [("-", "3"), ("*", "2"), ("/", "7"), ("^", "3"), ("%", "5")]), [(c[2], c[3]) for c in chains])
+        self.assertEqual([c[3] for c in rt._folded_chains("x = 10 - 3 * 2")], [])  # 3 * 2 binds first
+        self.assertEqual(list(rt._folded_chains("x = 2 ^ 3 ^ 2")), [])  # right associative
+        unfold = [t for k, t in rt._rewrites(["local s = 0 + 1 + 2"], 0) if k.startswith("unfold")]
+        self.assertIn("local s = 0\ns += 1\ns += 2", unfold)
+
+    def test_rewrites_join_runs_and_inline_aliases(self):
+        lines = ["Y = nil", "F = nil", "f = nil", "print(Y)"]
+        kinds = dict(rt._rewrites(lines, 0))
+        self.assertEqual(kinds["join2"].split("\n")[0], "Y, F = nil, nil")
+        self.assertEqual(kinds["join3"].split("\n")[0], "Y, F, f = nil, nil, nil")
+        alias = dict(rt._rewrites(["local mk = vector.create", "local v = mk(1, 2, 3)", "t.mk = mk"], 0))
+        self.assertEqual(alias["alias"], "local v = vector.create(1, 2, 3)\nt.mk = vector.create")
+        self.assertNotIn("join2", dict(rt._rewrites(["a, b = f()", "c = 1"], 0)))  # would cut f's results
+
+
 class BranchAndAlignEdges(unittest.TestCase):
     """Hand-built bytecode for _tokens edge cases, and the _align / merge_functions bounds."""
 
@@ -1209,6 +1234,53 @@ class CompileLaunchErrors(unittest.TestCase):
 
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
+    def test_repair_joins_a_split_multiple_assignment(self):
+        orig_src = b"local a = {}\nfunction a:add(x)\n\tself.x, a.y = self.x + x, 20\n\treturn self\nend\nreturn a\n"
+        split = b"local a = {}\nfunction a:add(x)\n\tself.x += x\n\ta.y = 20\n\treturn self\nend\nreturn a\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        before = rt.check_source(orig, COMPILER, split)
+        self.assertLess(before["score"], 1.0)
+        fixed = rt.repair(orig, COMPILER, split, before)
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"join": 1})
+        self.assertIn(b"self.x, a.y = self.x + (x), 20", fixed["source"])
+
+    def test_merge_takes_a_function_another_candidate_repairs_to_exact(self):
+        orig_src = (b"local function f(n)\n\treturn n * 2\nend\nlocal t = {}\nfunction t:add(x)\n"
+                    b"\tself.x, t.y = self.x + x, 20\n\treturn self\nend\nreturn f, t\n")  # fmt: skip
+        base = orig_src.replace(b"\tself.x, t.y = self.x + x, 20\n", b"\tlocal v = self.x + x\n\tself.x = v\n\tt.y = 20\n")
+        other = orig_src.replace(b"n * 2", b"n * 3").replace(
+            b"\tself.x, t.y = self.x + x, 20\n", b"\tself.x += x\n\tt.y = 20\n")  # fmt: skip
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        res = rt.pick(rt.parse(binary, roblox_encoded=False), COMPILER, [("a", base), ("b", other)], merge=True)
+        self.assertEqual(res["merged"]["score"], 1.0)
+        self.assertEqual(res["merged"]["repaired"]["kept"], {"spliced": 1})
+        self.assertIn(b"return n * 2", res["merged"]["source"])
+
+    def test_repair_unfolds_a_constant_chain(self):
+        orig_src = b"local x = 10\nx -= 3; x *= 2; x %= 5\nprint(x)\n"
+        folded = b"print((10 - 3) * 2 % 5)\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        fixed = rt.repair(orig, COMPILER, folded, rt.check_source(orig, COMPILER, folded))
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"unfold": 1})
+
+    def test_repair_keeps_nothing_that_is_only_closer(self):
+        # joining `a = 1` and `b = a + 1` reads the old `a`: closer bytecode, other behaviour
+        orig_src = b"a = 1\nb = a + 1\nprint(a, b, c)\n"
+        cand = b"a = 1\nb = a + 1\nprint(a, b)\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        orig = rt.parse(binary, roblox_encoded=False)
+        before = rt.check_source(orig, COMPILER, cand)
+        fixed = rt.repair(orig, COMPILER, cand, before)
+        self.assertIsNone(fixed["source"])
+        self.assertEqual(fixed["kept"], {})
+
     def test_benchmark_real_scorer_coverage(self):
         from types import SimpleNamespace
         from unittest.mock import patch
