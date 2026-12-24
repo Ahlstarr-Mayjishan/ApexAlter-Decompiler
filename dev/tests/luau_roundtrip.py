@@ -201,7 +201,7 @@ class BenchmarkCoverage(unittest.TestCase):
                     self.assertEqual(row["cases"], 1)
                     for field in ("output", "behaves", "roundTripExact", "exactButMisbehaves"):
                         self.assertEqual(row[field], 0)
-                self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "referenceFailed": 4,
+                self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "notRun": 0, "referenceFailed": 4,
                                                       "compileFailed": 1, "duplicate": 0, "scored": 0, "unscored": 1,
                                                       "allCandidatesFailed": 0})
                 self.assertIn("Scorer results: 0/1", (root / "report.md").read_text())
@@ -1241,6 +1241,32 @@ class WithCompiler(unittest.TestCase):
             self.assertEqual(data["totals"]["scriptNoWinner"], 2)
             self.assertEqual(data["rows"]["fixture"]["scriptWins"], 2)
             self.assertEqual(data["rows"]["fixture"]["cases"], 6)
+
+    def test_benchmark_static_corpus_is_scored_but_never_run(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import roundtrip_bench as bench
+
+        def produce(tool, bc, out, timeout):
+            shutil.copy(FIX / "sample-renamed.luau", out)
+            return SimpleNamespace(produced=True, timed_out=False, crashed=False)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "_load_bench") as loader:
+            root = Path(tmp) / "roblox"
+            root.mkdir()
+            shutil.copy(FIX / "sample.luau", root / "script.luau")
+            harness = loader.return_value
+            harness.load_tools.return_value = ([SimpleNamespace(name="fixture")], [])
+            harness.run_tool.side_effect = produce
+            harness.run_script.return_value = (1, b"")  # a Roblox script fails under plain luau
+            report = Path(tmp) / "report.json"
+            self.assertEqual(bench.main(["--bench-dir", tmp, "--bin", tmp, "--static-corpus", str(root), "--luau", "fake",
+                                         "--luau-compile", str(COMPILER), "--json", str(report)]), 0)
+            harness.run_script.assert_not_called()
+            data = json.loads(report.read_text())
+            self.assertEqual((data["coverage"]["included"], data["coverage"]["notRun"]), (2, 2))
+            row = data["rows"]["fixture"]
+            self.assertEqual((row["roundTripExact"], row["behaves"], row["exactButMisbehaves"]), (2, 0, 0))
 
     def test_check_source_round_trips(self):
         orig = load("sample.bin")
