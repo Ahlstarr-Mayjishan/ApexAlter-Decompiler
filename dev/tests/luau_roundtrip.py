@@ -1209,22 +1209,6 @@ class CompileLaunchErrors(unittest.TestCase):
 
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
-    def test_functions_no_closure_reaches_are_paired_with_the_candidates(self):
-        # O2 keeps the body of an inlined call; a decompiler can keep it in dead code
-        # (one with upvalues stays below exact: what they refer to cannot be proven)
-        orig_src = b"print((function(x) return x * 2 end)(20))\n"
-        kept = b"print(40)\nif false then\n\tlocal _ = function(x) return x * 2 end\nend\n"
-        wrong = kept.replace(b"x * 2", b"x * 3")
-        binary, err = rt.compile_source(COMPILER, orig_src, 2)
-        self.assertIsNone(err)
-        orig = rt.parse(binary, roblox_encoded=False)
-        dead = [i for i in range(len(orig.protos)) if i != orig.main]
-        for cand, exact in ((kept, True), (wrong, False)):
-            res = rt.check_source(orig, COMPILER, cand)
-            got = next(f for f in res["functions"] if f["index"] == dead[0])
-            self.assertEqual(got["score"] >= 1.0, exact, cand)
-            self.assertIsNotNone(got.get("candidateIndex"))
-
     def test_benchmark_real_scorer_coverage(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -1553,6 +1537,25 @@ class CorpusValidation(unittest.TestCase):
                 with self.subTest(path=bad), contextlib.redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(bench.main(args + ["--corpus", str(bad)]), 2)
                     self.assertIn(str(bad), err.getvalue())
+
+
+@unittest.skipUnless(COMPILER, "luau-compile not found")
+class UnreachedFunctions(unittest.TestCase):
+    def test_functions_no_closure_reaches_are_paired_with_the_candidates(self):
+        # O2 keeps the body of an inlined call; a decompiler can keep it in dead code
+        # (one with upvalues stays below exact: what they refer to cannot be proven)
+        orig_src = b"print((function(x) return x * 2 end)(20))\n"
+        kept = b"print(40)\nif false then\n\tlocal _ = function(x) return x * 2 end\nend\n"
+        wrong = kept.replace(b"x * 2", b"x * 3")
+        binary, err = rt.compile_source(COMPILER, orig_src, 2)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        dead = [i for i in range(len(orig.protos)) if i != orig.main]
+        for cand, exact in ((kept, True), (wrong, False)):
+            res = rt.check_source(orig, COMPILER, cand)
+            got = next(f for f in res["functions"] if f["index"] == dead[0])
+            self.assertEqual(got["score"] >= 1.0, exact, cand)
+            self.assertIsNotNone(got.get("candidateIndex"))
 
 
 if __name__ == "__main__":
