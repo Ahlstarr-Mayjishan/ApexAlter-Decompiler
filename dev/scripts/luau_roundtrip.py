@@ -51,7 +51,8 @@ names, the whole script is recompiled, and the swap is kept only if the script
 score rises. So the merged source never scores below the best single candidate.
 Then ``repair`` rewrites statements a decompiler split or reshaped (a multiple
 assignment written as several, ``x += 1`` for ``x, y = x + 1, 2``, an alias local
-for a global such as ``vector.create``) and keeps a rewrite only if it makes one
+for a global such as ``vector.create``, ``(10 - 3) * 2`` written for ``x = 10; x -= 3;
+x *= 2``) and keeps a rewrite only if it makes one
 more function compile back exactly and none worse; a function another candidate's
 text repairs to exact is spliced in the same way.
 
@@ -1694,10 +1695,11 @@ def merge_functions(
 #
 # Decompilers write a multiple assignment such as ``a, b = 1, x`` as two statements, write
 # ``self.x, t.y = self.x + p, 20`` as ``self.x += p`` and ``t.y = 20``, or load a global once into
-# an alias local (``local createVector = vector.create``). Luau compiles the two forms differently,
+# an alias local (``local createVector = vector.create``), or fold ``local x = 10; x -= 3; x *= 2``
+# into one expression ``(10 - 3) * 2``. Luau compiles the two forms differently,
 # so such a function never compiles back to the same bytecode. ``repair`` tries one rewrite at a
 # time on the lines of the functions that are not exact (join a run of assignments, inline an
-# alias or a one-use temporary), recompiles, and keeps it only if one more function is then exact
+# alias or a one-use temporary, unfold a constant chain into steps), recompiles, and keeps it only if one more function is then exact
 # and none scores lower. Exact bytecode is the proof that the rewrite kept behaviour; a rewrite
 # that only scores closer is dropped, since closer bytecode can still run differently.
 
@@ -1792,8 +1794,72 @@ def _substitute(text: str, name: str, value: str) -> str:
     return "".join(out)
 
 
+_PREC = {"+": 1, "-": 1, "*": 2, "/": 2, "//": 2, "%": 2, "^": 3}
+_NOT_ATOM = {"and", "or", "not", "nil", "true", "false", "function", "local", "then", "do", "end", "if", "else", "in"}
+
+
+def _folded_chains(line: str):
+    """(start, end, literal, steps) for each left-deep arithmetic chain that starts at a number literal.
+
+    ``((10 - 3) * 2 / 7) ^ 3 % 5`` gives ``10`` and ``[("-", "3"), ("*", "2"), ...]``: a decompiler
+    writes it for ``local x = 10; x -= 3; x *= 2 ...``, and Luau folds the chain into one constant.
+    """
+    try:
+        toks = [t for t in _lex(line) if t.kind != "eof"]
+    except Exception:
+        return
+
+    def atom(i: int) -> int | None:
+        if i >= len(toks):
+            return None
+        t = toks[i]
+        if t.kind == "number":
+            return i
+        if t.syntax == "-" and i + 1 < len(toks) and toks[i + 1].kind == "number":
+            return i + 1
+        if t.kind == "name" and t.syntax not in _NOT_ATOM:
+            return i
+        return None
+
+    for s, t in enumerate(toks):
+        if t.kind != "number":
+            continue
+        leading = 0
+        while s - leading - 1 >= 0 and toks[s - leading - 1].syntax == "(":
+            leading += 1
+        for k in range(leading + 1):  # how many of the `(` before the literal belong to the chain
+            steps, i, opened, prev = [], s + 1, k, None
+            while i < len(toks):
+                while i < len(toks) and toks[i].syntax == ")" and opened > 0:
+                    opened, i, prev = opened - 1, i + 1, None
+                if i >= len(toks) or toks[i].syntax not in _PREC:
+                    break
+                op = toks[i].syntax
+                if prev is not None and (_PREC[op] > _PREC[prev] or (op == "^" and prev == "^")):
+                    break  # not left-deep: the right side binds first
+                j = atom(i + 1)
+                if j is None or (j + 1 < len(toks) and toks[j + 1].syntax in _PREC and _PREC[toks[j + 1].syntax] > _PREC[op]):
+                    break
+                steps.append((op, line[toks[i + 1].start : toks[j].end]))
+                prev, i = op, j + 1
+            if opened == 0 and len(steps) >= 2:
+                yield (toks[s - k].start if k else t.start), toks[i - 1].end, line[t.start : t.end], steps
+
+
 def _rewrites(lines: list[str], a: int):
     """(kind, new text) for each repair that starts at line ``a``."""
+    # `print(((10 - 3) * 2 / 7) ^ 3 % 5)` for `local x = 10; x -= 3; x *= 2 ...; print(x)`
+    line = lines[a]
+    indent = line[: len(line) - len(line.lstrip())]
+    for n, (start, end, literal, steps) in enumerate(_folded_chains(line)):
+        declared = re.fullmatch(r"\s*local\s+([A-Za-z_]\w*)\s*=\s*", line[:start])
+        if declared and not line[end:].strip():
+            name, rest = declared.group(1), []
+        else:
+            name = "folded"
+            rest = [line[:start] + name + line[end:]]
+        body = [f"{indent}local {name} = {literal}", *(f"{indent}{name} {op}= {x}" for op, x in steps)]
+        yield f"unfold{n}", "\n".join(lines[:a] + body + rest + lines[a + 1 :])
     first = _assignment(lines[a])
     if not first:
         return

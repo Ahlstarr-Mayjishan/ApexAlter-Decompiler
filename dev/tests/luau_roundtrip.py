@@ -1110,6 +1110,14 @@ class Rewrites(unittest.TestCase):
         for line in ("if a then b = 1 end", "local function f() end", "x = function()", "return a", "f(x)", "a == b"):
             self.assertIsNone(rt._assignment(line), line)
 
+    def test_folded_chains_are_left_deep_from_a_literal(self):
+        chains = list(rt._folded_chains("print(((10 - 3) * 2 / 7) ^ 3 % 5)"))
+        self.assertIn(("10", [("-", "3"), ("*", "2"), ("/", "7"), ("^", "3"), ("%", "5")]), [(c[2], c[3]) for c in chains])
+        self.assertEqual([c[3] for c in rt._folded_chains("x = 10 - 3 * 2")], [])  # 3 * 2 binds first
+        self.assertEqual(list(rt._folded_chains("x = 2 ^ 3 ^ 2")), [])  # right associative
+        unfold = [t for k, t in rt._rewrites(["local s = 0 + 1 + 2"], 0) if k.startswith("unfold")]
+        self.assertIn("local s = 0\ns += 1\ns += 2", unfold)
+
     def test_rewrites_join_runs_and_inline_aliases(self):
         lines = ["Y = nil", "F = nil", "f = nil", "print(Y)"]
         kinds = dict(rt._rewrites(lines, 0))
@@ -1251,6 +1259,16 @@ class WithCompiler(unittest.TestCase):
         self.assertEqual(res["merged"]["score"], 1.0)
         self.assertEqual(res["merged"]["repaired"]["kept"], {"spliced": 1})
         self.assertIn(b"return n * 2", res["merged"]["source"])
+
+    def test_repair_unfolds_a_constant_chain(self):
+        orig_src = b"local x = 10\nx -= 3; x *= 2; x %= 5\nprint(x)\n"
+        folded = b"print((10 - 3) * 2 % 5)\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        fixed = rt.repair(orig, COMPILER, folded, rt.check_source(orig, COMPILER, folded))
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"unfold": 1})
 
     def test_repair_keeps_nothing_that_is_only_closer(self):
         # joining `a = 1` and `b = a + 1` reads the old `a`: closer bytecode, other behaviour
