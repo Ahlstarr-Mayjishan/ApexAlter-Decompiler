@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import shutil
 import subprocess
@@ -89,6 +90,10 @@ def main(argv: list[str] | None = None) -> int:
             if verdict != "same" and len(lines) < 300:
                 lines.append(f"- {folder.name}/{f.relative_to(src_dir)}: {verdict}")
                 lines += [f"  - {d}" for d in diffs[:5]]
+                a = f.read_text("utf-8").splitlines()
+                b = polished.read_text("utf-8").splitlines()
+                changed = [d for d in difflib.unified_diff(a, b, "before", "after", n=0, lineterm="") if d[:1] in "+-@"]
+                lines += ["  ```diff", *(f"  {d}" for d in changed[:40]), "  ```"]
     summary = (f"files {totals['files']}, polished {totals['polished']}, same bytecode {totals['same']}, "
                f"differs {totals['differs']}, polished file does not compile {totals['after does not compile']}, "
                f"input does not compile {totals['before does not compile']}, not UTF-8 {totals['notUtf8']}")  # fmt: skip
