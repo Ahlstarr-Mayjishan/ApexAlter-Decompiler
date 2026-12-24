@@ -49,6 +49,11 @@ script is patched with each function that another candidate got right: the
 function's text is spliced in, captured locals are renamed to the base script's
 names, the whole script is recompiled, and the swap is kept only if the script
 score rises. So the merged source never scores below the best single candidate.
+Then ``repair`` rewrites statements a decompiler split or reshaped (a multiple
+assignment written as several, ``x += 1`` for ``x, y = x + 1, 2``, an alias local
+for a global such as ``vector.create``) and keeps a rewrite only if it makes one
+more function compile back exactly and none worse; a function another candidate's
+text repairs to exact is spliced in the same way.
 
 Order matters: candidates are listed in trust order (Potassium's source, then
 each ``--alt`` as given). A score below exact proves nothing about behaviour,
@@ -244,6 +249,9 @@ class Proto:
     flow: list[str] = field(default_factory=list)
     unproven: list[str] = field(default_factory=list)  # why flow cannot prove this function exact
     upvalue_names: list[str] = field(default_factory=list)  # only with -g2 debug info
+    # no NEWCLOSURE/DUPCLOSURE creates it: the compiler inlined every call (-O2) or dropped the code
+    # that would create it as dead, and kept the body, so the bytecode gives no place to put it
+    uncreated: bool = False
 
 
 @dataclass
@@ -412,6 +420,8 @@ def parse(data: bytes, roblox_encoded: bool | None = None) -> Chunk:
     for p in protos:
         p.tokens, p.flow = _tokens(p, chunk.decode_key, protos, captures)
     _resolve_upvalues(protos, captures)
+    for p in protos:
+        p.uncreated = p.index != main and p.index not in captures
     return chunk
 
 
@@ -982,6 +992,8 @@ def compare(orig: Chunk, cand: Chunk) -> dict:
             "line": op.line,
             "weight": max(1, len(op.tokens)),
         }
+        if op.uncreated:
+            record["uncreated"] = True
         if ci is None:
             record.update(score=0.0, candidateLine=None, reason="missing-in-candidate")
             functions.append(record)
@@ -1179,6 +1191,7 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
     }
     if merge and best is not None and len(results) > 1:
         out["merged"] = merge_functions(orig, compiler, candidates, results, best, table)
+        _repair_merged(orig, compiler, candidates, results, best, out["merged"])
     if best is not None:
         merged = out.get("merged") or {}
         selected = merged if merged.get("functions") else results[best]
@@ -1186,6 +1199,62 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
         if selected.get("partialCheck"):
             out["selectedPartialCheck"] = selected["partialCheck"]
     return out
+
+
+def _repair_merged(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], results: list[dict], best: int,
+                   merged: dict) -> None:  # fmt: skip
+    """Run ``repair`` on the merged script (or the best one) and fold the result into ``merged``.
+
+    A function the merged script still gets wrong may come from another candidate whose own
+    text repairs to exact (one decompiler writes ``x += p`` where the other writes temporaries),
+    so the other candidates are repaired too and such functions are spliced in.
+    """
+    if results[best].get("error") or merged["score"] >= EXACT:
+        return
+    source = merged.get("source") or candidates[best][1]
+    current = {"score": merged["score"], "functions": merged.get("functions") or results[best]["functions"],
+               "counts": merged.get("counts") or results[best]["counts"], "optLevel": results[best].get("optLevel")}  # fmt: skip
+    fixed = repair(orig, compiler, source, current)
+    kept, tried = Counter(fixed["kept"]), fixed["tried"]
+    text, current = (fixed["source"] or source), fixed
+    for ci, res in enumerate(results):
+        weak = {f["index"] for f in current["functions"] if f["score"] < EXACT}
+        if ci == best or res.get("error") or not weak:
+            continue
+        if all(f["score"] >= EXACT or f["index"] not in weak for f in res["functions"]):
+            continue
+        alt = repair(orig, compiler, candidates[ci][1], res)
+        tried += alt["tried"]
+        newly = [f["index"] for f in alt["functions"] if f["score"] >= EXACT and f["index"] in weak]
+        if not alt["source"] or not newly:
+            continue
+        alt_layout = _layout(orig, compiler, alt["source"])
+        for index in newly:
+            base_layout = _layout(orig, compiler, text if isinstance(text, bytes) else text.encode("utf-8"))
+            if base_layout is None or alt_layout is None:
+                break
+            spliced = _splice(base_layout, alt_layout, index)
+            if spliced is None:
+                continue
+            res2 = check_source(orig, compiler, spliced.encode("utf-8"))
+            before = {f["index"]: f["score"] for f in current["functions"]}
+            now = {f["index"]: f["score"] for f in res2.get("functions") or ()}
+            if not res2.get("error") and now.get(index, 0.0) >= EXACT and all(
+                f["score"] >= before.get(f["index"], 0.0) - 1e-9 for f in res2["functions"]
+            ):
+                text, current = spliced.encode("utf-8"), res2
+                kept["spliced"] += 1
+    merged["repaired"] = {"kept": dict(kept), "tried": tried}
+    if not kept:
+        return
+    final = check_source(orig, compiler, text if isinstance(text, bytes) else text.encode("utf-8"))  # every level
+    if final.get("error") or final["score"] <= merged["score"]:
+        return
+    merged.update(score=final["score"], functions=final["functions"], counts=final["counts"],
+                  source=text if isinstance(text, bytes) else text.encode("utf-8"))  # fmt: skip
+    merged.pop("partialCheck", None)
+    if final.get("partialCheck"):
+        merged["partialCheck"] = final["partialCheck"]
 
 
 # --------------------------------------------------------------------------- per-function ensemble
@@ -1266,7 +1335,7 @@ def function_table(results: list[dict]) -> list[dict]:
     scores: dict[int, list[tuple[float, int]]] = {}
     for ci, res in enumerate(results):
         for f in res["functions"]:
-            rows.setdefault(f["index"], {k: f.get(k) for k in ("index", "name", "line", "weight")})
+            rows.setdefault(f["index"], {k: f.get(k) for k in ("index", "name", "line", "weight", "uncreated") if k in f})
             scores.setdefault(f["index"], []).append((f["score"], -ci))
     table = []
     for index in sorted(rows):
@@ -1628,6 +1697,194 @@ def merge_functions(
     }
 
 
+# --------------------------------------------------------------------------- verified repairs
+#
+# Decompilers write a multiple assignment such as ``a, b = 1, x`` as two statements, write
+# ``self.x, t.y = self.x + p, 20`` as ``self.x += p`` and ``t.y = 20``, or load a global once into
+# an alias local (``local createVector = vector.create``). Luau compiles the two forms differently,
+# so such a function never compiles back to the same bytecode. ``repair`` tries one rewrite at a
+# time on the lines of the functions that are not exact (join a run of assignments, inline an
+# alias or a one-use temporary), recompiles, and keeps it only if one more function is then exact
+# and none scores lower. Exact bytecode is the proof that the rewrite kept behaviour; a rewrite
+# that only scores closer is dropped, since closer bytecode can still run differently.
+
+REPAIR_MAX_TRIES = 300  # bound per script; each try is one compile
+REPAIR_MAX_JOIN = 6  # longest run of assignments joined into one
+_COMPOUND = {"+=": "+", "-=": "-", "*=": "*", "/=": "/", "//=": "//", "%=": "%", "^=": "^", "..=": ".."}
+_BLOCK_WORDS = {"function", "do", "end", "then", "elseif", "repeat", "until", "while", "for", "return", "break",
+                "continue", "goto", "export", "type"}  # fmt: skip
+
+
+def _assignment(line: str) -> tuple[bool, list[str], list[str]] | None:
+    """(is local, targets, values) for a one-line assignment; a compound one is expanded."""
+    try:
+        tokens = [t for t in _lex(line) if t.kind != "eof"]
+    except Exception:
+        return None
+    while tokens and tokens[-1].syntax == ";":
+        tokens.pop()
+    if not tokens or any(t.syntax in _BLOCK_WORDS for t in tokens) or tokens[0].syntax == "if":
+        return None
+    is_local = tokens[0].syntax == "local"
+    depth, eq, cuts = 0, None, []  # cuts: top-level commas
+    for i, t in enumerate(tokens):
+        syn = t.syntax
+        if syn in ("(", "[", "{"):
+            depth += 1
+        elif syn in (")", "]", "}"):
+            depth -= 1
+        elif depth == 0 and syn == ",":
+            cuts.append(i)
+        elif depth == 0 and eq is None and (syn == "=" or syn in _COMPOUND):
+            eq = i
+    if eq is None or eq == int(is_local) or depth != 0 or eq == len(tokens) - 1:
+        return None
+
+    def parts(lo: int, hi: int) -> list[str]:
+        bounds = [lo, *(c for c in cuts if lo <= c < hi), hi]
+        out = []
+        for a, b in zip(bounds, bounds[1:]):
+            first = a if a == lo else a + 1
+            if first >= b:
+                return []
+            out.append(line[tokens[first].start : tokens[b - 1].end].strip())
+        return out
+
+    targets, values = parts(int(is_local), eq), parts(eq + 1, len(tokens))
+    if not targets or not values:
+        return None
+    op = tokens[eq].syntax
+    if op != "=":
+        if is_local or len(targets) != 1 or len(values) != 1:
+            return None
+        values = [f"{targets[0]} {_COMPOUND[op]} ({values[0]})"]
+    return is_local, targets, values
+
+
+def _owned_lines(text: str, layout: _Layout | None, index: int, main: int) -> list[int]:
+    """0-based line numbers of ``text`` that belong to function ``index`` itself, not to a nested one."""
+    starts = [0]
+    for k, ch in enumerate(text):
+        if ch == "\n":
+            starts.append(k + 1)
+    spans = list(layout.span.values()) if layout else []
+    own = layout.span.get(index) if layout and index != main else (0, len(text))
+    if own is None:
+        return []
+    inner = [sp for sp in spans if own[0] <= sp[0] and sp[1] <= own[1] and sp != own]
+    out = []
+    for n, at in enumerate(starts):
+        if own[0] <= at < own[1] and not any(a <= at < b for a, b in inner):
+            out.append(n)
+    return out
+
+
+_PATH = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){1,2}")
+
+
+def _substitute(text: str, name: str, value: str) -> str:
+    """``text`` with free uses of ``name`` replaced by ``value``; fields after ``.``/``:`` stay."""
+    try:
+        tokens = _lex(text)
+    except Exception:
+        return text
+    out, last, prev = [], 0, None
+    for tok in tokens:
+        if tok.kind == "name" and tok.value == name and (prev is None or prev.syntax not in (".", ":", "::")):
+            out += [text[last : tok.start], value]
+            last = tok.end
+        if tok.kind != "comment":
+            prev = tok
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _rewrites(lines: list[str], a: int):
+    """(kind, new text) for each repair that starts at line ``a``."""
+    first = _assignment(lines[a])
+    if not first:
+        return
+    # a run of single assignments: `Y = nil`, `F = nil`, `f = nil` -> `Y, F, f = nil, nil, nil`
+    run = [first]
+    while len(run) < REPAIR_MAX_JOIN and a + len(run) < len(lines):
+        nxt = _assignment(lines[a + len(run)])
+        # `a, b = f()` takes all of f's results; a value after it would cut them
+        if not nxt or nxt[0] != first[0] or len(run[-1][1]) != len(run[-1][2]):
+            break
+        run.append(nxt)
+        indent = lines[a][: len(lines[a]) - len(lines[a].lstrip())]
+        targets = [t for r in run for t in r[1]]
+        values = [v for r in run for v in r[2]]
+        new = f"{indent}{'local ' if first[0] else ''}{', '.join(targets)} = {', '.join(values)}"
+        yield f"join{len(run)}", "\n".join(lines[:a] + [new] + lines[a + len(run) :])
+    # `local createVector = vector.create`: an alias the decompiler made for a global it saw loaded once
+    if first[0] and len(first[1]) == 1 and len(first[2]) == 1 and _PATH.fullmatch(first[2][0]):
+        name = first[1][0].split(":", 1)[0].strip()
+        if re.fullmatch(r"[A-Za-z_]\w*", name):
+            rest = _substitute("\n".join(lines[a + 1 :]), name, first[2][0])
+            yield "alias", "\n".join(lines[:a] + [rest])
+    # `local a2 = a` then one use of a2: a temporary the decompiler named
+    if first[0] and len(first[1]) == 1 and len(first[2]) == 1:
+        name = first[1][0].split(":", 1)[0].strip()
+        rest = "\n".join(lines[a + 1 :])
+        if re.fullmatch(r"[A-Za-z_]\w*", name) and len(re.findall(rf"(?<![\w.:]){re.escape(name)}\b", rest)) == 1:
+            value = first[2][0]
+            if not re.fullmatch(r"[\w.]+|\"[^\"]*\"", value):
+                value = f"({value})"
+            yield "inline", "\n".join(lines[:a] + [_substitute(rest, name, value)])
+
+
+def repair(orig: Chunk, compiler: Path, source: bytes, current: dict) -> dict:
+    """Rewrite split statements in the functions of ``source`` that are not exact (see the comment above)."""
+    text = source.decode("utf-8", "replace")
+    tried = 0
+    kept: Counter = Counter()
+    level = current.get("optLevel", OPT_LEVELS[0])
+    failed: set[tuple] = set()  # a rewrite that did not help is not tried again on the same lines
+    while tried < REPAIR_MAX_TRIES:
+        weak = [f["index"] for f in current["functions"] if f["score"] < EXACT]
+        if not weak:
+            break
+        layout = _layout(orig, compiler, text.encode("utf-8")) if weak != [orig.main] else None
+        lines = text.split("\n")
+        starts = sorted({n for index in weak for n in _owned_lines(text, layout, index, orig.main) if lines[n].strip()})
+        before = {f["index"]: f["score"] for f in current["functions"]}
+        better = None
+        for a in starts:
+            for kind, cand_text in _rewrites(lines, a):
+                key = (kind, *lines[a : a + REPAIR_MAX_JOIN])
+                if key in failed:
+                    continue
+                if tried >= REPAIR_MAX_TRIES:
+                    break
+                tried += 1
+                failed.add(key)
+                binary, _ = compile_source(compiler, cand_text.encode("utf-8"), level)
+                if binary is None:
+                    continue
+                try:
+                    res = compare(orig, parse(binary, roblox_encoded=False))
+                except DecodeError:
+                    continue
+                # Only an exact function proves the rewrite kept behaviour, so a closer but
+                # still different function is not enough: one more must be exact, none worse.
+                exact = sum(f["score"] >= EXACT for f in res["functions"])
+                if exact > sum(v >= EXACT for v in before.values()) and all(
+                    f["score"] >= before.get(f["index"], 0.0) - 1e-9 for f in res["functions"]
+                ):
+                    res["optLevel"] = level
+                    better = (kind, cand_text, res)
+                    break
+            if better or tried >= REPAIR_MAX_TRIES:
+                break
+        if better is None:
+            break
+        kind, text, current = better
+        kept[kind.rstrip("0123456789")] += 1
+    return {"kept": dict(kept), "tried": tried, "score": current["score"], "functions": current["functions"],
+            "counts": current["counts"], "source": text.encode("utf-8") if kept else None}  # fmt: skip
+
+
 # --------------------------------------------------------------------------- diagnostics
 
 
@@ -1657,6 +1914,8 @@ def _token_kind(token: str) -> str:
 def difference_kind(op: Proto, cp: Proto | None) -> tuple[str, str]:
     """(group, example) for why a recompiled function differs from the original."""
     if cp is None:
+        if op.uncreated:
+            return "never created: inlined or dead code (no closure makes it)", ""
         return "missing in the candidate", ""
     leaked = undeclared_locals(op.tokens, cp.tokens)
     if leaked:  # first: it also shows up as a lost upvalue, but this is the cause
@@ -1774,6 +2033,8 @@ def _tally(totals: Counter, result: dict) -> None:
             totals["fn:onlyExact:" + row["exactBy"][0]] += 1
         if not row["exactBy"]:
             totals["fn:noneExact"] += 1
+            if row.get("uncreated"):
+                totals["fn:noneExactUncreated"] += 1  # kept by the compiler but never created: nothing to decompile it from
         if row["score"] < DIFFERS:
             totals["fn:allFar"] += 1
     for cand in result["candidates"]:
@@ -1786,6 +2047,14 @@ def _tally(totals: Counter, result: dict) -> None:
         totals["merged:functionsSwapped"] += sum(merged["swapped"].values())
     for why, n in ((merged or {}).get("skipped") or {}).items():
         totals["merged:skipped:" + why] += n
+    kept = ((merged or {}).get("repaired") or {}).get("kept") or {}
+    if kept and merged.get("source"):
+        totals["merged:repairedScripts"] += 1
+        for kind, n in kept.items():
+            totals["merged:repair:" + kind] += n
+        final_exact = {f["index"] for f in merged.get("functions") or () if f["score"] >= EXACT}
+        # functions no decompiler got right that the repaired script gets right
+        totals["fn:noneExactRepaired"] += sum(1 for row in result["functions"] if not row["exactBy"] and row["index"] in final_exact)
     final = merged["score"] if merged else result["bestScore"] or 0.0
     totals["final:" + bucket(final)] += 1
 
@@ -1816,7 +2085,7 @@ def _script_entry(result: dict, texts: bool = False) -> tuple[dict, bytes | None
     merged = result.get("merged")
     if merged:
         source = merged.get("source")
-        entry["merged"] = {k: merged.get(k) for k in ("score", "base", "swapped", "tried", "skipped", "counts", "functions")}
+        entry["merged"] = {k: merged.get(k) for k in ("score", "base", "swapped", "tried", "skipped", "repaired", "counts", "functions")}
         if merged.get("partialCheck"):
             entry["merged"]["partialCheck"] = merged["partialCheck"]
         if merged.get("noGain"):  # source text only when asked (bench diagnosis on public test code)

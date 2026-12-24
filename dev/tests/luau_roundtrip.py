@@ -1103,6 +1103,23 @@ class UndeclaredLocals(unittest.TestCase):
         self.assertEqual(rt.undeclared_locals(orig, orig), [])
 
 
+class Rewrites(unittest.TestCase):
+    def test_assignment_splits_targets_and_values_at_the_top_level(self):
+        self.assertEqual(rt._assignment("\tself.x += p;"), (False, ["self.x"], ["self.x + (p)"]))
+        self.assertEqual(rt._assignment("local a, b = f(x, y), {1, 2}"), (True, ["a", "b"], ["f(x, y)", "{1, 2}"]))
+        for line in ("if a then b = 1 end", "local function f() end", "x = function()", "return a", "f(x)", "a == b"):
+            self.assertIsNone(rt._assignment(line), line)
+
+    def test_rewrites_join_runs_and_inline_aliases(self):
+        lines = ["Y = nil", "F = nil", "f = nil", "print(Y)"]
+        kinds = dict(rt._rewrites(lines, 0))
+        self.assertEqual(kinds["join2"].split("\n")[0], "Y, F = nil, nil")
+        self.assertEqual(kinds["join3"].split("\n")[0], "Y, F, f = nil, nil, nil")
+        alias = dict(rt._rewrites(["local mk = vector.create", "local v = mk(1, 2, 3)", "t.mk = mk"], 0))
+        self.assertEqual(alias["alias"], "local v = vector.create(1, 2, 3)\nt.mk = vector.create")
+        self.assertNotIn("join2", dict(rt._rewrites(["a, b = f()", "c = 1"], 0)))  # would cut f's results
+
+
 class BranchAndAlignEdges(unittest.TestCase):
     """Hand-built bytecode for _tokens edge cases, and the _align / merge_functions bounds."""
 
@@ -1209,6 +1226,55 @@ class CompileLaunchErrors(unittest.TestCase):
 
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
+    def test_functions_the_compiler_never_creates_are_marked(self):
+        src = b"local a\n(function(x) a = x end)(23)\nlocal f = function(y) return y end\nprint(a, f(1))\n"
+        for level, uncreated in ((1, []), (2, [0])):
+            binary, err = rt.compile_source(COMPILER, src, level)
+            self.assertIsNone(err)
+            chunk = rt.parse(binary, roblox_encoded=False)
+            got = [i for i, p in enumerate(chunk.protos) if p.uncreated]
+            self.assertEqual(got, uncreated, level)
+            missing = rt.compare(chunk, rt.parse(rt.compile_source(COMPILER, b"local a\na = 23\nprint(a, (function(y) return y end)(1))\n", level)[0], roblox_encoded=False))
+            if uncreated:
+                self.assertTrue(next(f for f in missing["functions"] if f["index"] == 0).get("uncreated"))
+
+    def test_repair_joins_a_split_multiple_assignment(self):
+        orig_src = b"local a = {}\nfunction a:add(x)\n\tself.x, a.y = self.x + x, 20\n\treturn self\nend\nreturn a\n"
+        split = b"local a = {}\nfunction a:add(x)\n\tself.x += x\n\ta.y = 20\n\treturn self\nend\nreturn a\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        before = rt.check_source(orig, COMPILER, split)
+        self.assertLess(before["score"], 1.0)
+        fixed = rt.repair(orig, COMPILER, split, before)
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"join": 1})
+        self.assertIn(b"self.x, a.y = self.x + (x), 20", fixed["source"])
+
+    def test_merge_takes_a_function_another_candidate_repairs_to_exact(self):
+        orig_src = (b"local function f(n)\n\treturn n * 2\nend\nlocal t = {}\nfunction t:add(x)\n"
+                    b"\tself.x, t.y = self.x + x, 20\n\treturn self\nend\nreturn f, t\n")  # fmt: skip
+        base = orig_src.replace(b"\tself.x, t.y = self.x + x, 20\n", b"\tlocal v = self.x + x\n\tself.x = v\n\tt.y = 20\n")
+        other = orig_src.replace(b"n * 2", b"n * 3").replace(
+            b"\tself.x, t.y = self.x + x, 20\n", b"\tself.x += x\n\tt.y = 20\n")  # fmt: skip
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        res = rt.pick(rt.parse(binary, roblox_encoded=False), COMPILER, [("a", base), ("b", other)], merge=True)
+        self.assertEqual(res["merged"]["score"], 1.0)
+        self.assertEqual(res["merged"]["repaired"]["kept"], {"spliced": 1})
+        self.assertIn(b"return n * 2", res["merged"]["source"])
+
+    def test_repair_keeps_nothing_that_is_only_closer(self):
+        # joining `a = 1` and `b = a + 1` reads the old `a`: closer bytecode, other behaviour
+        orig_src = b"a = 1\nb = a + 1\nprint(a, b, c)\n"
+        cand = b"a = 1\nb = a + 1\nprint(a, b)\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        orig = rt.parse(binary, roblox_encoded=False)
+        before = rt.check_source(orig, COMPILER, cand)
+        fixed = rt.repair(orig, COMPILER, cand, before)
+        self.assertIsNone(fixed["source"])
+        self.assertEqual(fixed["kept"], {})
+
     def test_benchmark_real_scorer_coverage(self):
         from types import SimpleNamespace
         from unittest.mock import patch
