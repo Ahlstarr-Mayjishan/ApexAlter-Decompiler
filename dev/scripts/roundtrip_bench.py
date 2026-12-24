@@ -9,12 +9,17 @@ at -O0/-O1/-O2, decompile each bytecode with every decompiler found under
 * run every output and the ensemble with ``luau`` and compare exit code and stdout
   with the original, so a round-trip score is checked against real behaviour.
 
+``--static-corpus`` folders hold scripts that cannot run under plain ``luau``
+(Roblox code that needs ``game``): they are compiled and scored by round trip
+only, and the behaviour columns leave them out.
+
 Prints a Markdown table; ``--json`` keeps the numbers. Counts only, no source.
 
 Usage:
     python -I dev/scripts/roundtrip_bench.py --bench-dir dev/bench --bin BIN \\
         --luau BIN/luau/luau --luau-compile BIN/luau/luau-compile \\
-        --only tovek,fission --corpus dev/bench/corpus [--corpus conformance] [--json out.json]
+        --only tovek,fission --corpus dev/bench/corpus [--corpus conformance] \\
+        [--static-corpus "Roblox scripts"] [--json out.json]
 
 functionsWon counts functions where that decompiler scored strictly highest;
 ties are counted once as "tied".
@@ -72,7 +77,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--luau", required=True)
     ap.add_argument("--luau-compile", required=True)
     ap.add_argument("--only", help="comma-separated decompiler names in trust order (most reliable first)")
-    ap.add_argument("--corpus", type=Path, action="append", required=True)
+    ap.add_argument("--corpus", type=Path, action="append", default=[])
+    ap.add_argument("--static-corpus", type=Path, action="append", default=[],
+                    help="folder of scripts scored by round trip only, never run (Roblox code)")
     ap.add_argument("--opt", default="1,2", help="Roblox ships -O1/-O2; the check recompiles at those")
     ap.add_argument("--timeout", type=float, default=10.0)
     ap.add_argument("--run-timeout", type=float, default=5.0)
@@ -95,10 +102,18 @@ def main(argv: list[str] | None = None) -> int:
     args.luau = _resolve_tool(args.luau)
     args.luau_compile = _resolve_tool(args.luau_compile)
 
-    for corpus in args.corpus:
+    if not args.corpus and not args.static_corpus:
+        ap.error("give at least one --corpus or --static-corpus")
+    for corpus in [*args.corpus, *args.static_corpus]:
         if not corpus.is_dir() or not any(src.is_file() for src in corpus.glob("*.luau")):
             print(f"--corpus requires a directory containing .luau files: {corpus}", file=sys.stderr)
             return 2
+    try:
+        args.static_roots = {d.resolve() for d in args.static_corpus}
+    except (OSError, RuntimeError) as exc:
+        print(f"cannot resolve corpus paths ({type(exc).__name__})", file=sys.stderr)
+        return 2
+    args.corpus = [*args.corpus, *(d for d in args.static_corpus if d not in args.corpus)]
 
     only = [name.strip() for name in args.only.split(",")] if args.only is not None else None
     if only and not all(only):
@@ -189,30 +204,34 @@ def _corpus_labels(roots: list[Path]) -> dict[Path, str]:
 
 def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> int:
     compiler = Path(args.luau_compile)
-    coverage = dict(planned=0, included=0, referenceFailed=0, compileFailed=0, duplicate=0,
+    coverage = dict(planned=0, included=0, notRun=0, referenceFailed=0, compileFailed=0, duplicate=0,
                     scored=0, unscored=0, allCandidatesFailed=0)
     bc_dir = work / "bc"
     bc_dir.mkdir()
 
     # 1. expected behaviour and bytecode
-    cases: dict[str, tuple[str, tuple[int, bytes]]] = {}  # stem -> (file name to run as, expected)
+    # stem -> (file name to run as, expected); expected is None for --static-corpus scripts
+    cases: dict[str, tuple[str, tuple[int, bytes] | None]] = {}
     originals: dict[str, Path] = {}
     labels = _corpus_labels(args.corpus)
     for d in args.corpus:
         label = labels[d.resolve()]
+        static = d.resolve() in args.static_roots
         for src in sorted(path for path in d.glob("*.luau") if path.is_file()):
             coverage["planned"] += len(opts)
-            exp_dir = work / "expected" / str(coverage["planned"])
-            exp_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy(src, exp_dir / src.name)
-            try:
-                expected = bench.run_script(args.luau, exp_dir, src.name, args.run_timeout)
-            except OSError as exc:
-                print(f"cannot run reference with --luau ({type(exc).__name__})", file=sys.stderr)
-                return 2
-            if expected is None or expected[0] != 0:
-                coverage["referenceFailed"] += len(opts)
-                continue
+            expected = None
+            if not static:
+                exp_dir = work / "expected" / str(coverage["planned"])
+                exp_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy(src, exp_dir / src.name)
+                try:
+                    expected = bench.run_script(args.luau, exp_dir, src.name, args.run_timeout)
+                except OSError as exc:
+                    print(f"cannot run reference with --luau ({type(exc).__name__})", file=sys.stderr)
+                    return 2
+                if expected is None or expected[0] != 0:
+                    coverage["referenceFailed"] += len(opts)
+                    continue
             for o in opts:
                 try:
                     proc = rt.run_compiler(
@@ -237,10 +256,12 @@ def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> 
                 (bc_dir / f"{stem}.bin").write_bytes(proc.stdout)
                 cases[stem] = (src.name, expected)
                 originals[stem] = src
+                coverage["notRun"] += static
     print(f"{len(cases)} bytecode cases, decompilers: {[t.name for t in tools]}, missing: {missing}", file=sys.stderr)
 
     coverage["included"] = len(cases)
-    summary = ("Corpus coverage: {included}/{planned} cases included. Excluded by reference failure: "
+    summary = ("Corpus coverage: {included}/{planned} cases included ({notRun} scored by round trip only, "
+               "not run). Excluded by reference failure: "
                "{referenceFailed}, compile failure: {compileFailed}, duplicate key: {duplicate}.").format(**coverage)
     if not cases:
         print(summary, file=sys.stderr)
@@ -275,8 +296,10 @@ def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> 
     report = rt.score_folder(bc_dir, compiler, alts, merge=True, out=chosen, texts=args.diagnose)
 
     # 4. behaviour of every output and of the ensemble
-    def behaves(source: Path, stem: str) -> bool:
+    def behaves(source: Path, stem: str) -> bool | None:
         name, expected = cases[stem]
+        if expected is None:
+            return None
         run_dir = work / "run" / source.parent.name / stem
         run_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy(source, run_dir / name)
@@ -307,8 +330,9 @@ def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> 
                 continue
             c["output"] += 1
             ok = behaves(src, stem)
-            behaved[(name, stem)] = ok
-            c["behaves"] += ok
+            if ok is not None:
+                behaved[(name, stem)] = ok
+                c["behaves"] += ok
             entry = by_stem.get(stem)
             if entry is None:
                 continue
@@ -318,7 +342,7 @@ def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> 
                 score = next((x["score"] for x in entry["candidates"] if x["candidate"] == name), 0.0)
             exact = score >= rt.EXACT
             c["roundTripExact"] += exact
-            c["exactButMisbehaves"] += exact and not ok
+            c["exactButMisbehaves"] += exact and ok is False
     totals = report["totals"]
     for name, _ in alts:
         rows[name]["functionsWon"] = totals.get("fn:win:" + name, 0)
