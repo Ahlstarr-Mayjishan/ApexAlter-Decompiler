@@ -1846,8 +1846,64 @@ def _folded_chains(line: str):
                 yield (toks[s - k].start if k else t.start), toks[i - 1].end, line[t.start : t.end], steps
 
 
+def _bare_local(lines: list[str], a: int, indent: str, name: str) -> int | None:
+    """Line of the ``local name`` (no value) that opens the block holding line ``a``, if any."""
+    for k in range(a - 1, -1, -1):
+        line = lines[k]
+        if not line.strip():
+            continue
+        depth = len(line) - len(line.lstrip())
+        if depth < len(indent):
+            return None  # left the block that holds line a
+        if depth == len(indent) and re.fullmatch(rf"\s*local\s+{re.escape(name)}\s*;?\s*", line):
+            return k
+    return None
+
+
+def _if_value(lines: list[str], a: int):
+    """(name, condition/value pairs, else value, last line) for ``if c then x = a else x = b end``."""
+    m = re.fullmatch(r"(\s*)if\s+(.+?)\s+then\s*", lines[a])
+    if not m:
+        return None
+    indent, conds, values, name, i = m.group(1), [m.group(2)], [], None, a + 1
+    while i + 1 < len(lines):
+        body, line = _assignment(lines[i]), lines[i]
+        if not body or body[0] or len(body[1]) != 1 or len(body[2]) != 1:
+            return None
+        if len(line) - len(line.lstrip()) <= len(indent):
+            return None
+        target = body[1][0].strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*", target) or (name is not None and target != name):
+            return None
+        name = target
+        values.append(body[2][0])
+        nxt = lines[i + 1].rstrip()
+        if nxt == indent + "end":
+            if len(conds) != len(values) - 1:
+                return None  # no else: the variable can stay nil, which an if-expression cannot say
+            return name, list(zip(conds, values)), values[-1], i + 1
+        e = re.fullmatch(re.escape(indent) + r"elseif\s+(.+?)\s+then\s*", nxt)
+        if e and len(conds) == len(values):
+            conds.append(e.group(1))
+        elif nxt != indent + "else" or len(conds) != len(values):
+            return None
+        i += 2
+    return None
+
+
 def _rewrites(lines: list[str], a: int):
     """(kind, new text) for each repair that starts at line ``a``."""
+    # `local x` ... `if c then x = a else x = b end` for `local x = if c then a else b`: a decompiler
+    # declares the variable first, so the bytecode gets a LOADNIL and closures capture it by reference
+    found = _if_value(lines, a)
+    if found:
+        name, branches, last, end = found
+        indent = lines[a][: len(lines[a]) - len(lines[a].lstrip())]
+        k = _bare_local(lines, a, indent, name)
+        if k is not None:
+            expr = " elseif ".join(f"{c} then {v}" for c, v in branches)
+            new = f"{indent}local {name} = if {expr} else {last}"
+            yield "ifvalue", "\n".join(lines[:k] + lines[k + 1 : a] + [new] + lines[end + 1 :])
     # `print(((10 - 3) * 2 / 7) ^ 3 % 5)` for `local x = 10; x -= 3; x *= 2 ...; print(x)`
     line = lines[a]
     indent = line[: len(line) - len(line.lstrip())]
@@ -1863,6 +1919,13 @@ def _rewrites(lines: list[str], a: int):
     first = _assignment(lines[a])
     if not first:
         return
+    # `local x` ... `x = f()` for `local x = f()`
+    if not first[0] and len(first[1]) == 1 and len(first[2]) == 1 and re.fullmatch(r"[A-Za-z_]\w*", first[1][0].strip()):
+        name = first[1][0].strip()
+        k = _bare_local(lines, a, lines[a][: len(lines[a]) - len(lines[a].lstrip())], name)
+        if k is not None:
+            new = lines[a].replace(name, f"local {name}", 1)
+            yield "declare", "\n".join(lines[:k] + lines[k + 1 : a] + [new] + lines[a + 1 :])
     # a run of single assignments: `Y = nil`, `F = nil`, `f = nil` -> `Y, F, f = nil, nil, nil`
     run = [first]
     while len(run) < REPAIR_MAX_JOIN and a + len(run) < len(lines):
@@ -1893,12 +1956,56 @@ def _rewrites(lines: list[str], a: int):
             yield "inline", "\n".join(lines[:a] + [_substitute(rest, name, value)])
 
 
+_HOISTS = ("ifvalue", "declare")
+
+
+def _hoist_pass(orig: Chunk, compiler: Path, text: str, current: dict, level: int) -> tuple[str, dict, int, int]:
+    """Move every ``local x`` declared ahead of its first value down to that value, together.
+
+    A closure that captures several such variables only becomes exact once all of them move,
+    so one move at a time never shows a gain. A move is kept while no function scores lower,
+    and the whole pass is kept only if it ends with more exact functions (see ``repair``).
+    Returns (text, result, moves kept, compiles).
+    """
+    lines, a, moved, tried, best = text.split("\n"), 0, 0, 0, current
+    start = {f["index"]: f["score"] for f in current["functions"]}
+    while a < len(lines) and tried < REPAIR_MAX_TRIES:
+        for kind, cand_text in _rewrites(lines, a):
+            if kind not in _HOISTS:
+                continue
+            tried += 1
+            binary, _ = compile_source(compiler, cand_text.encode("utf-8"), level)
+            if binary is None:
+                continue
+            try:
+                res = compare(orig, parse(binary, roblox_encoded=False))
+            except DecodeError:
+                continue
+            was = {f["index"]: f["score"] for f in best["functions"]}
+            if all(f["score"] >= was.get(f["index"], 0.0) - 1e-9 for f in res["functions"]) and any(
+                f["score"] > was.get(f["index"], 0.0) + 1e-9 for f in res["functions"]
+            ):
+                res["optLevel"] = level
+                lines, best, moved = cand_text.split("\n"), res, moved + 1
+                a = max(a - 2, -1)
+                break
+        a += 1
+    exact = sum(f["score"] >= EXACT for f in best["functions"])
+    if moved and exact > sum(v >= EXACT for v in start.values()):
+        return "\n".join(lines), best, moved, tried
+    return text, current, 0, tried
+
+
 def repair(orig: Chunk, compiler: Path, source: bytes, current: dict) -> dict:
     """Rewrite split statements in the functions of ``source`` that are not exact (see the comment above)."""
     text = source.decode("utf-8", "replace")
     tried = 0
     kept: Counter = Counter()
     level = current.get("optLevel", OPT_LEVELS[0])
+    if any(f["score"] < EXACT for f in current["functions"]):
+        text, current, moved, tried = _hoist_pass(orig, compiler, text, current, level)
+        if moved:
+            kept["hoist"] += moved
     failed: set[tuple] = set()  # a rewrite that did not help is not tried again on the same lines
     while tried < REPAIR_MAX_TRIES:
         weak = [f["index"] for f in current["functions"] if f["score"] < EXACT]
@@ -1911,6 +2018,8 @@ def repair(orig: Chunk, compiler: Path, source: bytes, current: dict) -> dict:
         better = None
         for a in starts:
             for kind, cand_text in _rewrites(lines, a):
+                if kind in _HOISTS:
+                    continue  # done together by _hoist_pass
                 key = (kind, *lines[a : a + REPAIR_MAX_JOIN])
                 if key in failed:
                     continue

@@ -1118,6 +1118,17 @@ class Rewrites(unittest.TestCase):
         unfold = [t for k, t in rt._rewrites(["local s = 0 + 1 + 2"], 0) if k.startswith("unfold")]
         self.assertIn("local s = 0\ns += 1\ns += 2", unfold)
 
+    def test_rewrites_move_a_hoisted_local_to_its_value(self):
+        lines = ["local v", "print(1)", "if a then", "\tv = 1", "elseif b then", "\tv = g(2)", "else", "\tv = 3", "end", "print(v)"]
+        found = [t for k, t in rt._rewrites(lines, 2) if k == "ifvalue"]
+        self.assertEqual(found, ["print(1)\nlocal v = if a then 1 elseif b then g(2) else 3\nprint(v)"])
+        # no else: v can stay nil, which an if-expression cannot say
+        self.assertEqual([k for k, _ in rt._rewrites(["local v", "if a then", "\tv = 1", "end"], 1)], [])
+        declared = [t for k, t in rt._rewrites(["local x", "foo()", "x = bar(1)"], 2) if k == "declare"]
+        self.assertEqual(declared, ["foo()\nlocal x = bar(1)"])
+        # the declaration must open the same block
+        self.assertEqual([k for k, _ in rt._rewrites(["do", "\tlocal x", "end", "x = 1"], 3) if k == "declare"], [])
+
     def test_rewrites_join_runs_and_inline_aliases(self):
         lines = ["Y = nil", "F = nil", "f = nil", "print(Y)"]
         kinds = dict(rt._rewrites(lines, 0))
@@ -1269,6 +1280,21 @@ class WithCompiler(unittest.TestCase):
         fixed = rt.repair(orig, COMPILER, folded, rt.check_source(orig, COMPILER, folded))
         self.assertEqual(fixed["score"], 1.0)
         self.assertEqual(fixed["kept"], {"unfold": 1})
+
+    def test_repair_moves_hoisted_locals_together(self):
+        # the closure captures root and base by value only once both are declared with their value,
+        # so neither move alone makes a function exact
+        orig_src = b'local mode = ...\nlocal root = if mode then "a" else "b"\nlocal base = if mode then mode .. "/" else "x"\n' \
+            b'local function path(name)\n\treturn base .. root .. name\nend\nprint(path("f"))\n'
+        cand = b'local mode = ...\nlocal root\nlocal base\nif mode then\n\troot = "a"\nelse\n\troot = "b"\nend\n' \
+            b'if mode then\n\tbase = mode .. "/"\nelse\n\tbase = "x"\nend\n' \
+            b'local function path(name)\n\treturn base .. root .. name\nend\nprint(path("f"))\n'
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        fixed = rt.repair(orig, COMPILER, cand, rt.check_source(orig, COMPILER, cand))
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"hoist": 2})
 
     def test_repair_keeps_nothing_that_is_only_closer(self):
         # joining `a = 1` and `b = a + 1` reads the old `a`: closer bytecode, other behaviour
