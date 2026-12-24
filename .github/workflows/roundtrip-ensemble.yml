@@ -133,6 +133,19 @@ jobs:
             --json results/ensemble.json --md results/ensemble.md --diagnose
           cat results/ensemble.md >> "$GITHUB_STEP_SUMMARY"
 
+      # Roblox code needs `game`, so plain luau cannot run it: these are scored by
+      # round trip only. The bench corpus is test code; this shows real scripts.
+      - name: Ensemble on Roblox code (round trip only)
+        run: |
+          python -I dev/scripts/roundtrip_bench.py --bench-dir dev/bench --bin bin \
+            --luau bin/luau/luau --luau-compile bin/luau/luau-compile \
+            --only tovek,fission,unluac \
+            --static-corpus "Roblox scripts" \
+            --static-corpus dev/tests/fixtures/blink --static-corpus dev/tests/fixtures/zap \
+            --timeout 60 --run-timeout 5 --jobs 4 \
+            --json results/roblox.json --md results/roblox.md
+          { echo; echo "## Roblox code (round trip only)"; cat results/roblox.md; } >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v4
         with:
           name: roundtrip-ensemble
