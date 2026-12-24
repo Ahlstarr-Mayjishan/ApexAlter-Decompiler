@@ -201,7 +201,7 @@ class BenchmarkCoverage(unittest.TestCase):
                     self.assertEqual(row["cases"], 1)
                     for field in ("output", "behaves", "roundTripExact", "exactButMisbehaves"):
                         self.assertEqual(row[field], 0)
-                self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "referenceFailed": 4,
+                self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "notRun": 0, "referenceFailed": 4,
                                                       "compileFailed": 1, "duplicate": 0, "scored": 0, "unscored": 1,
                                                       "allCandidatesFailed": 0})
                 self.assertIn("Scorer results: 0/1", (root / "report.md").read_text())
@@ -1103,6 +1103,49 @@ class UndeclaredLocals(unittest.TestCase):
         self.assertEqual(rt.undeclared_locals(orig, orig), [])
 
 
+class Rewrites(unittest.TestCase):
+    def test_assignment_splits_targets_and_values_at_the_top_level(self):
+        self.assertEqual(rt._assignment("\tself.x += p;"), (False, ["self.x"], ["self.x + (p)"]))
+        self.assertEqual(rt._assignment("local a, b = f(x, y), {1, 2}"), (True, ["a", "b"], ["f(x, y)", "{1, 2}"]))
+        for line in ("if a then b = 1 end", "local function f() end", "x = function()", "return a", "f(x)", "a == b"):
+            self.assertIsNone(rt._assignment(line), line)
+
+    def test_folded_chains_are_left_deep_from_a_literal(self):
+        chains = list(rt._folded_chains("print(((10 - 3) * 2 / 7) ^ 3 % 5)"))
+        self.assertIn(("10", [("-", "3"), ("*", "2"), ("/", "7"), ("^", "3"), ("%", "5")]), [(c[2], c[3]) for c in chains])
+        self.assertEqual([c[3] for c in rt._folded_chains("x = 10 - 3 * 2")], [])  # 3 * 2 binds first
+        self.assertEqual(list(rt._folded_chains("x = 2 ^ 3 ^ 2")), [])  # right associative
+        unfold = [t for k, t in rt._rewrites(["local s = 0 + 1 + 2"], 0) if k.startswith("unfold")]
+        self.assertIn("local s = 0\ns += 1\ns += 2", unfold)
+
+    def test_rewrites_move_a_hoisted_local_to_its_value(self):
+        lines = ["local v", "print(1)", "if a then", "\tv = 1", "elseif b then", "\tv = g(2)", "else", "\tv = 3", "end", "print(v)"]
+        found = [t for k, t in rt._rewrites(lines, 2) if k == "ifvalue"]
+        self.assertEqual(found, ["print(1)\nlocal v = if a then 1 elseif b then g(2) else 3\nprint(v)"])
+        # no else: v can stay nil, which an if-expression cannot say
+        self.assertEqual([k for k, _ in rt._rewrites(["local v", "if a then", "\tv = 1", "end"], 1)], [])
+        declared = [t for k, t in rt._rewrites(["local x", "foo()", "x = bar(1)"], 2) if k == "declare"]
+        self.assertEqual(declared, ["foo()\nlocal x = bar(1)"])
+        # the declaration must open the same block
+        self.assertEqual([k for k, _ in rt._rewrites(["do", "\tlocal x", "end", "x = 1"], 3) if k == "declare"], [])
+
+    def test_rewrites_split_a_local_declared_in_an_outer_block(self):
+        lines = ["local v", "if t then", "\tv = t.x", "end"]
+        self.assertIn("local v\nif t then\n\tlocal v = t.x\nend", [t for k, t in rt._rewrites(lines, 2) if k == "shadow"])
+        self.assertIn("if t then\n\tv = t.x\nend", [t for k, t in rt._rewrites(lines, 0) if k == "drop"])
+        # a declaration in a block that has closed is not an outer one
+        self.assertEqual([k for k, _ in rt._rewrites(["do", "\tlocal v", "end", "if t then", "\tv = 1", "end"], 4)], [])
+
+    def test_rewrites_join_runs_and_inline_aliases(self):
+        lines = ["Y = nil", "F = nil", "f = nil", "print(Y)"]
+        kinds = dict(rt._rewrites(lines, 0))
+        self.assertEqual(kinds["join2"].split("\n")[0], "Y, F = nil, nil")
+        self.assertEqual(kinds["join3"].split("\n")[0], "Y, F, f = nil, nil, nil")
+        alias = dict(rt._rewrites(["local mk = vector.create", "local v = mk(1, 2, 3)", "t.mk = mk"], 0))
+        self.assertEqual(alias["alias"], "local v = vector.create(1, 2, 3)\nt.mk = vector.create")
+        self.assertNotIn("join2", dict(rt._rewrites(["a, b = f()", "c = 1"], 0)))  # would cut f's results
+
+
 class BranchAndAlignEdges(unittest.TestCase):
     """Hand-built bytecode for _tokens edge cases, and the _align / merge_functions bounds."""
 
@@ -1209,6 +1252,81 @@ class CompileLaunchErrors(unittest.TestCase):
 
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
+    def test_repair_joins_a_split_multiple_assignment(self):
+        orig_src = b"local a = {}\nfunction a:add(x)\n\tself.x, a.y = self.x + x, 20\n\treturn self\nend\nreturn a\n"
+        split = b"local a = {}\nfunction a:add(x)\n\tself.x += x\n\ta.y = 20\n\treturn self\nend\nreturn a\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        before = rt.check_source(orig, COMPILER, split)
+        self.assertLess(before["score"], 1.0)
+        fixed = rt.repair(orig, COMPILER, split, before)
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"join": 1})
+        self.assertIn(b"self.x, a.y = self.x + (x), 20", fixed["source"])
+
+    def test_merge_takes_a_function_another_candidate_repairs_to_exact(self):
+        orig_src = (b"local function f(n)\n\treturn n * 2\nend\nlocal t = {}\nfunction t:add(x)\n"
+                    b"\tself.x, t.y = self.x + x, 20\n\treturn self\nend\nreturn f, t\n")  # fmt: skip
+        base = orig_src.replace(b"\tself.x, t.y = self.x + x, 20\n", b"\tlocal v = self.x + x\n\tself.x = v\n\tt.y = 20\n")
+        other = orig_src.replace(b"n * 2", b"n * 3").replace(
+            b"\tself.x, t.y = self.x + x, 20\n", b"\tself.x += x\n\tt.y = 20\n")  # fmt: skip
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        res = rt.pick(rt.parse(binary, roblox_encoded=False), COMPILER, [("a", base), ("b", other)], merge=True)
+        self.assertEqual(res["merged"]["score"], 1.0)
+        self.assertEqual(res["merged"]["repaired"]["kept"], {"spliced": 1})
+        self.assertIn(b"return n * 2", res["merged"]["source"])
+
+    def test_repair_unfolds_a_constant_chain(self):
+        orig_src = b"local x = 10\nx -= 3; x *= 2; x %= 5\nprint(x)\n"
+        folded = b"print((10 - 3) * 2 % 5)\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        fixed = rt.repair(orig, COMPILER, folded, rt.check_source(orig, COMPILER, folded))
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"unfold": 1})
+
+    def test_repair_moves_hoisted_locals_together(self):
+        # the closure captures root and base by value only once both are declared with their value,
+        # so neither move alone makes a function exact
+        orig_src = b'local mode = ...\nlocal root = if mode then "a" else "b"\nlocal base = if mode then mode .. "/" else "x"\n' \
+            b'local function path(name)\n\treturn base .. root .. name\nend\nprint(path("f"))\n'
+        cand = b'local mode = ...\nlocal root\nlocal base\nif mode then\n\troot = "a"\nelse\n\troot = "b"\nend\n' \
+            b'if mode then\n\tbase = mode .. "/"\nelse\n\tbase = "x"\nend\n' \
+            b'local function path(name)\n\treturn base .. root .. name\nend\nprint(path("f"))\n'
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        fixed = rt.repair(orig, COMPILER, cand, rt.check_source(orig, COMPILER, cand))
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"hoist": 2})
+
+    def test_repair_splits_locals_that_shared_a_register(self):
+        # two block locals the decompiler wrote as one variable declared at the top
+        orig_src = b"local t = ...\nif t then\n\tlocal a = t.x\n\tprint(function() return a end)\nend\n" \
+            b"if not t then\n\tlocal b = 2\n\tprint(function() return b end)\nend\n"
+        cand = b"local t = ...\nlocal v\nif t then\n\tv = t.x\n\tprint(function() return v end)\nend\n" \
+            b"if not t then\n\tv = 2\n\tprint(function() return v end)\nend\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        fixed = rt.repair(orig, COMPILER, cand, rt.check_source(orig, COMPILER, cand))
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"hoist": 2})
+
+    def test_repair_keeps_nothing_that_is_only_closer(self):
+        # joining `a = 1` and `b = a + 1` reads the old `a`: closer bytecode, other behaviour
+        orig_src = b"a = 1\nb = a + 1\nprint(a, b, c)\n"
+        cand = b"a = 1\nb = a + 1\nprint(a, b)\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        orig = rt.parse(binary, roblox_encoded=False)
+        before = rt.check_source(orig, COMPILER, cand)
+        fixed = rt.repair(orig, COMPILER, cand, before)
+        self.assertIsNone(fixed["source"])
+        self.assertEqual(fixed["kept"], {})
+
     def test_benchmark_real_scorer_coverage(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -1241,6 +1359,32 @@ class WithCompiler(unittest.TestCase):
             self.assertEqual(data["totals"]["scriptNoWinner"], 2)
             self.assertEqual(data["rows"]["fixture"]["scriptWins"], 2)
             self.assertEqual(data["rows"]["fixture"]["cases"], 6)
+
+    def test_benchmark_static_corpus_is_scored_but_never_run(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import roundtrip_bench as bench
+
+        def produce(tool, bc, out, timeout):
+            shutil.copy(FIX / "sample-renamed.luau", out)
+            return SimpleNamespace(produced=True, timed_out=False, crashed=False)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "_load_bench") as loader:
+            root = Path(tmp) / "roblox"
+            root.mkdir()
+            shutil.copy(FIX / "sample.luau", root / "script.luau")
+            harness = loader.return_value
+            harness.load_tools.return_value = ([SimpleNamespace(name="fixture")], [])
+            harness.run_tool.side_effect = produce
+            harness.run_script.return_value = (1, b"")  # a Roblox script fails under plain luau
+            report = Path(tmp) / "report.json"
+            self.assertEqual(bench.main(["--bench-dir", tmp, "--bin", tmp, "--static-corpus", str(root), "--luau", "fake",
+                                         "--luau-compile", str(COMPILER), "--json", str(report)]), 0)
+            harness.run_script.assert_not_called()
+            data = json.loads(report.read_text())
+            self.assertEqual((data["coverage"]["included"], data["coverage"]["notRun"]), (2, 2))
+            row = data["rows"]["fixture"]
+            self.assertEqual((row["roundTripExact"], row["behaves"], row["exactButMisbehaves"]), (2, 0, 0))
 
     def test_check_source_round_trips(self):
         orig = load("sample.bin")
