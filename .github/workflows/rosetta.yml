@@ -1,0 +1,135 @@
+name: Rosetta
+on:
+  pull_request:
+    paths:
+      - 'dev/scripts/**'
+      - 'dev/tests/**'
+      - '.github/workflows/rosetta.yml'
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rosetta-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tools:
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [luau, tovek, fission, rosetta]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        if: matrix.tool != 'rosetta'
+        with:
+          ref: 313410cdd88c78ba5c53efd49286c5ecc0fddddc
+          sparse-checkout: dev/bench/ci
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.tool == 'rosetta'
+        with:
+          repository: Scrensayol/rosetta
+          ref: d3c6f7fb39e1f471a9abc016150dc6dc0f716a0c
+          path: rosetta
+          persist-credentials: false
+      - if: matrix.tool == 'tovek'
+        run: rustup toolchain install nightly-2026-06-15 --profile minimal --component rust-src --target wasm32-unknown-unknown
+      - if: matrix.tool == 'fission'
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: '3.31.6'
+      - if: matrix.tool == 'fission'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - if: matrix.tool != 'rosetta'
+        run: bash dev/bench/ci/build_tool.sh "${{ matrix.tool }}" "$RUNNER_TEMP/src" "$PWD/bin"
+      - if: matrix.tool == 'rosetta'
+        run: |
+          cargo build --locked --release --manifest-path rosetta/Cargo.toml
+          bash rosetta/compilers/build.sh 0.7.0+luau590 0.12.3+luau663
+          mkdir -p bin/rosetta
+          cp rosetta/target/release/rosetta rosetta/compilers/bin/luauc-* bin/rosetta/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools-${{ matrix.tool }}
+          path: bin/${{ matrix.tool }}/
+          if-no-files-found: error
+          retention-days: 1
+
+  benchmark:
+    needs: tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Scrensayol/rosetta
+          ref: d3c6f7fb39e1f471a9abc016150dc6dc0f716a0c
+          path: rosetta
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Scrensayol/sunberry
+          ref: dc03520bb1e0ad951e77257196303dd4c043bdbd
+          path: sunberry
+          persist-credentials: false
+      - name: Build separate Sunberry CLI
+        working-directory: sunberry
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: 0
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+        run: cargo build --release -p sunberry
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tools-*
+          merge-multiple: true
+          path: bin
+      - run: |
+          chmod +x bin/*
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+          echo "$PWD/sunberry/target/release" >> "$GITHUB_PATH"
+          echo "ROSETTA_COMPILERS=$PWD/bin" >> "$GITHUB_ENV"
+      - run: python3 -IB dev/tests/rosetta_adapter.py
+      - run: python3 -IB dev/scripts/rosetta_adapter.py regress
+      - name: Public comparison
+        run: |
+          set -eu
+          adapter=dev/scripts/rosetta_adapter.py
+          mkdir results
+          tiers=(correct hostile recovery malformed)
+          options=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            tiers=(correct)
+            [[ -f baseline/$adapter ]] || cp "$adapter" baseline/$adapter
+            options=(--quick --decompiler "base=python3 -IB baseline/$adapter apex {}")
+          fi
+          for tier in "${tiers[@]}"; do
+            rosetta bench --tier "$tier" --out results "${options[@]}" \
+              --decompiler "apex=python3 -IB $adapter apex {}" \
+              --decompiler "sunberry=python3 -IB $adapter sunberry {}" \
+              --decompiler "tovek=python3 -IB $adapter tovek {}" \
+              --decompiler "fission=python3 -IB $adapter fission {}"
+          done
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python3 -IB "$adapter" compare results/{base,apex}-correct-quick.json
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: public-rosetta-results
+          path: results/*.json
+          if-no-files-found: error
