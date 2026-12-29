@@ -46,19 +46,27 @@ def decompile(engine, path, encoded):
     if engine != "apex":
         return source(engine, path, encoded)
     chunk = rt.parse(path.read_bytes(), roblox_encoded=encoded)
+    compiler = Path(shutil.which("luau-compile") or "luau-compile")
     candidates = []
     for name in ENGINES:
         if encoded and name == "fission":
             continue
         try:
             body = source(name, path, encoded)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
             continue
         if body and body.strip():
+            if name == "sunberry":
+                # A structural match can undo a correct strict decompilation.
+                # Recompile without executing the source, including for fidelity.
+                _, error = rt.compile_source(compiler, body, 1)
+                if not error:
+                    return body
+                continue
             candidates.append((name, body))
     if not candidates:
         return None
-    result = rt.pick(chunk, Path(shutil.which("luau-compile") or "luau-compile"), candidates, merge=True)
+    result = rt.pick(chunk, compiler, candidates, merge=True)
     if all(c.get("error") for c in result["candidates"]):
         return None
     return (result.get("merged") or {}).get("source") or dict(candidates)[result["best"]]
@@ -103,7 +111,21 @@ def regress():
                 print(f"{name} O{level}: ok")
 
 
+def check_regression(report):
+    """Pin the historical behavioral failure independently of aggregate scores."""
+    if report["suite"].get("tier") != "correct" or report["suite"].get("name") != "rosetta-8":
+        return
+    profile = report["profiles"].index("O1g2+k663")
+    for section in report["sections"]:
+        if section["id"] == "generated":
+            for test in section["tests"]:
+                if test["name"] == "nasty1321" and test["results"][profile] == "p":
+                    return
+    raise ValueError("nasty1321 O1g2+k663 missing or failed")
+
+
 def compare(base, head):
+    check_regression(head)
     old, new = base["score"], head["score"]
     if not base["suite"]["hash"] or base["suite"] != head["suite"] or old["total"] != new["total"]:
         raise ValueError("different benchmark suites")
@@ -114,7 +136,7 @@ def compare(base, head):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=(*ENGINES, "apex", "regress", "compare"))
+    parser.add_argument("mode", choices=(*ENGINES, "apex", "regress", "compare", "check"))
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--roblox", action="store_true")
     args = parser.parse_args()
@@ -122,6 +144,8 @@ def main():
         parser.error("expected one input, two reports for compare, or no input for regress")
     if args.mode == "regress":
         regress()
+    elif args.mode == "check":
+        check_regression(json.loads(args.files[0].read_bytes()))
     elif args.mode == "compare":
         compare(*(json.loads(path.read_bytes()) for path in args.files))
     else:

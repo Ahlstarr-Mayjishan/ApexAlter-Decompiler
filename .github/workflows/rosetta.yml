@@ -126,6 +126,8 @@ jobs:
           done
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             python3 -IB "$adapter" compare results/{base,apex}-correct-quick.json
+          else
+            python3 -IB "$adapter" check results/apex-correct.json
           fi
       - uses: actions/upload-artifact@v4
         if: always()
