@@ -1,0 +1,143 @@
+"""Offline Rosetta CLI for ApexAlter's round-trip ensemble and its three inputs."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import luau_roundtrip as rt
+
+ENGINES = ("sunberry", "tovek", "fission")
+REGRESS = Path(__file__).resolve().parents[1] / "tests" / "regress.d"
+
+
+def run(cmd):
+    result = subprocess.run(cmd, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, cmd)
+    return result.stdout
+
+
+def source(name, path, encoded):
+    if name == "tovek":
+        return run(["luau-lifter", path] + (["-e"] if encoded else []))
+    if name == "sunberry":
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "result.luau"
+            run(["sunberry", "decompile", "--strict", "-n", "script", "-e", "203" if encoded else "1",
+                 "-i", path, "-o", out])
+            return out.read_bytes()
+    if encoded:
+        raise ValueError("Fission.Batch adapter only supports vanilla input")
+    for line in run(["Fission.Batch", "--kind", "bytecode", "--no-ir", path]).splitlines():
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(row, dict) and row.get("status") == "success" and isinstance(row.get("output"), str):
+            return row["output"].encode()
+    return None
+
+
+def decompile(engine, path, encoded):
+    if engine != "apex":
+        return source(engine, path, encoded)
+    chunk = rt.parse(path.read_bytes(), roblox_encoded=encoded)
+    candidates = []
+    for name in ENGINES:
+        if encoded and name == "fission":
+            continue
+        try:
+            body = source(name, path, encoded)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            continue
+        if body and body.strip():
+            candidates.append((name, body))
+    if not candidates:
+        return None
+    result = rt.pick(chunk, Path(shutil.which("luau-compile") or "luau-compile"), candidates, merge=True)
+    if all(c.get("error") for c in result["candidates"]):
+        return None
+    return (result.get("merged") or {}).get("source") or dict(candidates)[result["best"]]
+
+
+def cases(root):
+    suite = {}
+    for path in sorted(root.glob("*.luau")):
+        title, _, body = path.read_bytes().partition(b"\n")
+        name = title.removeprefix(b"--== ").strip().decode()
+        if not title.startswith(b"--== ") or not name or not body.strip():
+            raise ValueError(f"invalid case {path.name}")
+        if name in suite:
+            raise ValueError(f"duplicate case {name}")
+        suite[name] = body
+    if not suite:
+        raise ValueError("empty suite")
+    return suite
+
+
+def regress():
+    # Trusted repository fixtures only. Never execute a fidelity corpus.
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "case.luau"
+        bc = Path(tmp) / "case.luauc"
+        for name, body in cases(REGRESS).items():
+            src.write_bytes(body)
+            expected = run(["luau", src])
+            if not expected.strip():
+                raise ValueError(f"{name}: missing observable output")
+            for level in (1, 2):
+                raw, error = rt.compile_source(Path(shutil.which("luau-compile")), body, level)
+                if error:
+                    raise ValueError(f"{name}: compilation failed")
+                bc.write_bytes(raw)
+                outputs = [decompile("apex", bc, False) for _ in range(2)]
+                if not outputs[0] or outputs[0] != outputs[1]:
+                    raise ValueError(f"{name} O{level}: refused or unstable")
+                src.write_bytes(outputs[0])
+                if run(["luau", src]) != expected:
+                    raise ValueError(f"{name} O{level}: output mismatch")
+                print(f"{name} O{level}: ok")
+
+
+def compare(base, head):
+    old, new = base["score"], head["score"]
+    if not base["suite"]["hash"] or base["suite"] != head["suite"] or old["total"] != new["total"]:
+        raise ValueError("different benchmark suites")
+    print(f"public passes {old['passed']} -> {new['passed']} / {old['total']}")
+    if not new["passed"] or new["passed"] < old["passed"]:
+        raise ValueError("no passes or regression")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=(*ENGINES, "apex", "regress", "compare"))
+    parser.add_argument("files", nargs="*", type=Path)
+    parser.add_argument("--roblox", action="store_true")
+    args = parser.parse_args()
+    if len(args.files) != {"regress": 0, "compare": 2}.get(args.mode, 1):
+        parser.error("expected one input, two reports for compare, or no input for regress")
+    if args.mode == "regress":
+        regress()
+    elif args.mode == "compare":
+        compare(*(json.loads(path.read_bytes()) for path in args.files))
+    else:
+        try:
+            body = decompile(args.mode, args.files[0].resolve(), args.roblox)
+        except rt.DecodeError:
+            return 3
+        except subprocess.CalledProcessError as exc:
+            return 101 if exc.returncode < 0 or exc.returncode == 101 else 3
+        except subprocess.TimeoutExpired:
+            return 124
+        if not body or not body.strip():
+            return 3
+        sys.stdout.buffer.write(body)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

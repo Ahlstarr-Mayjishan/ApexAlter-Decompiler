@@ -1,0 +1,36 @@
+# Offline round-trip benchmarks
+
+This measures the Python ApexAlter ensemble in `scripts/luau_roundtrip.py`, not the
+Windows exporter or Rust polish pass. Sunberry is an independent GPL executable,
+never linked or shipped. Trust order is Sunberry, Tovek, Fission. The ensemble
+recompiles candidates and can merge functions. A structural match alone does
+not establish equivalent behavior.
+
+From the repository root put luau, luau-compile, sunberry, luau-lifter,
+Fission.Batch (with its worker) and rosetta on PATH. See the workflow for
+source revisions and the additional 590 and 663 compilers. Use a path without
+spaces in Rosetta command templates.
+
+```sh
+python -IB dev/tests/rosetta_adapter.py
+python -IB dev/scripts/rosetta_adapter.py regress
+rosetta bench --quick --tier correct --decompiler "apex=python -IB dev/scripts/rosetta_adapter.py apex {}"
+rosetta fidelity ./private-corpus --decompiler "apex=python -IB dev/scripts/rosetta_adapter.py apex {} --roblox"
+```
+
+Use apex, sunberry, tovek or fission before the input filename. Stdout is
+source only. Exit 3 indicates refusal. For Roblox-encoded dumps the ensemble
+uses Sunberry and Tovek only. Keep dumps offline. Fidelity measures structure
+without running scripts. Never use external dumps as executable fixtures.
+
+Add one trusted deterministic program per `tests/regress.d/NNN-name.luau`.
+Start with a unique `--== name` line and print the observable result. Record
+the seed in a comment for minimized fuzz failures. Cases run separately in
+filename order at O1 and O2. Each decompilation repeats twice and the selected
+source must be stable and print the original output.
+
+PRs compare quick public pass counts on identical suites. On first adoption
+the base uses the new driver with the base revision's picker. This is a
+starting baseline, not a comparison to a previously shipped CLI. Scheduled
+and manual runs produce all four public tiers. Inspect per-engine JSON,
+including seconds, failures and refusals. These scores exclude private tests.

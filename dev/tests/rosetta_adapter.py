@@ -1,0 +1,71 @@
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import rosetta_adapter as bench
+
+
+class AdapterTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_sorted_and_duplicate_names(self):
+        for name in ("b", "a"):
+            (self.root / (name + ".luau")).write_text("--== " + name + "\nprint(42)")
+        self.assertEqual(list(bench.cases(self.root)), ["a", "b"])
+        (self.root / "c.luau").write_text("--== a\nprint(1)")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            bench.cases(self.root)
+
+    def test_empty_suite_fails(self):
+        with self.assertRaises(ValueError):
+            bench.cases(self.root)
+
+    def test_bad_input_has_no_stdout(self):
+        path = self.root / "bad file"
+        path.write_bytes(b"\x00")
+        p = subprocess.run([sys.executable, "-IB", str(SCRIPTS / "rosetta_adapter.py"),
+                            "apex", str(path)], capture_output=True)
+        self.assertEqual((p.returncode, p.stdout), (3, b""))
+
+    def test_fission_jsonl(self):
+        record = json.dumps(dict(status="success", output="print(1)")).encode()
+        with patch.object(bench, "run", return_value=b"info\n" + record):
+            self.assertEqual(bench.source("fission", self.root, False), b"print(1)")
+
+    def test_sunberry_encoding_and_file_output(self):
+        def fake(cmd):
+            self.assertIn("--strict", cmd)
+            self.assertEqual(cmd[cmd.index("-e") + 1], "203")
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"print(2)")
+        with patch.object(bench, "run", side_effect=fake):
+            self.assertEqual(bench.source("sunberry", self.root, True), b"print(2)")
+
+    def test_regression_guard(self):
+        base = dict(suite={"hash": "x"}, score={"passed": 5, "total": 6})
+        bench.compare(base, base)
+        for bad in [dict(base, suite={"hash": "y"}), dict(base, score={"passed": 4, "total": 6}),
+                    dict(base, score={"passed": 5, "total": 7})]:
+            with self.assertRaises(ValueError):
+                bench.compare(base, bad)
+
+    @unittest.skipUnless(shutil.which("luau-compile"), "requires luau-compile")
+    def test_real_picker_rejects_broken_source(self):
+        source = b"print(42)"
+        path = self.root / "one file.luauc"
+        path.write_bytes(bench.rt.compile_source(Path("luau-compile"), source, 1)[0])
+        with patch.object(bench, "source", side_effect=[b"local =", source, None]):
+            self.assertEqual(bench.decompile("apex", path, False), source)
+
+
+if __name__ == "__main__":
+    unittest.main()
