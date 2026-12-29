@@ -42,6 +42,29 @@ def source(name, path, encoded):
     return None
 
 
+def needs_recovery(chunk, binary):
+    # Named captures plus useful type information give the picker additional
+    # evidence. Keep all candidates for these richer debug builds.
+    if any(p.upvalue_names for p in chunk.protos) and any(
+        p.types and p.types.informative for p in chunk.protos
+    ):
+        return True
+
+    def methods(parsed):
+        return sum(token.startswith("nc:") for p in parsed.protos for token in p.tokens)
+
+    # Rosetta's readability target is 90%. Small counts are noisy across
+    # optimization levels, so use the signal only for method-heavy inputs.
+    before = methods(chunk)
+    if before < 10:
+        return False
+    try:
+        after = methods(rt.parse(binary, roblox_encoded=False))
+    except rt.DecodeError:
+        return True
+    return after * 10 < before * 9
+
+
 def decompile(engine, path, encoded):
     if engine != "apex":
         return source(engine, path, encoded)
@@ -59,10 +82,11 @@ def decompile(engine, path, encoded):
             if name == "sunberry":
                 # A structural match can undo a correct strict decompilation.
                 # Recompile without executing the source, including for fidelity.
-                _, error = rt.compile_source(compiler, body, 1)
-                if not error:
+                binary, error = rt.compile_source(compiler, body, 1)
+                if error:
+                    continue
+                if not needs_recovery(chunk, binary):
                     return body
-                continue
             candidates.append((name, body))
     if not candidates:
         return None

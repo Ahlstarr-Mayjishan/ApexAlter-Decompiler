@@ -79,6 +79,22 @@ class AdapterTests(unittest.TestCase):
             ):
                 self.assertEqual(bench.decompile("apex", path, False), code)
 
+    def test_recovery_signals(self):
+        from types import SimpleNamespace
+
+        def chunk(calls, typed=False, named=False):
+            proto = SimpleNamespace(tokens=["nc:move"] * calls,
+                                    types=bench.rt.TypeInfo(params=["number"]) if typed else None,
+                                    upvalue_names=["n"] if named else [])
+            return SimpleNamespace(protos=[proto])
+
+        for typed, named, count, expected in [
+            (False, False, 32, True), (False, False, 38, False),
+            (True, False, 42, False), (True, True, 42, True)
+        ]:
+            with patch.object(bench.rt, "parse", return_value=chunk(count)):
+                self.assertEqual(bench.needs_recovery(chunk(42, typed, named), b"compiled"), expected)
+
     def test_nasty1321_guard(self):
         data = dict(suite={"tier": "correct", "name": "rosetta-8"}, profiles=["O1g2+k663"],
                     sections=[{"id": "generated", "tests": [{"name": "nasty1321", "results": "w"}]}])

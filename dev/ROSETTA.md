@@ -3,8 +3,11 @@
 This measures the Python ApexAlter ensemble in `scripts/luau_roundtrip.py`, not the
 Windows exporter or Rust polish pass. Sunberry is an independent GPL executable,
 never linked or shipped. Sunberry runs first in strict mode. If its nonempty source recompiles at O1,
-the adapter returns it without scoring or splicing. Otherwise the existing
-picker compares Tovek and Fission and can merge functions. A structural match alone does
+the adapter usually returns it without scoring or splicing. It keeps all
+candidates for the existing picker when the input contains informative types
+and named captures, or when fewer than 90% of at least ten method calls
+survive recompilation (a heuristic, since optimization levels vary).
+On refusal or invalid source it falls back to Tovek and Fission. A structural match alone does
 not establish equivalent behavior.
 
 From the repository root put luau, luau-compile, sunberry, luau-lifter,
