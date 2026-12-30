@@ -45,7 +45,7 @@ and a real DisplayName reached `WORLD-TREE` in a user export.
 | P1-5 | `_ref/LIVE-ATTRIBUTES.md` | PARTIAL | Live `attributes` probe and MCP tool (only the exporter `privacyPreview` exists); must follow the privacy rule | yes | M-L |
 | P1-6 | PROTOCOL real types + state payload samples | PARTIAL | `Instance<Class>` notation outside Remote Spy (`liveArgShapes` is already fused) | Live only | S / M |
 | P1-7 | DATA-SCHEMAS truncation | DONE | None (`data_schemas.py:trim_balanced` and `dataschemas/schema-N.md`) | no | S |
-| P1-8 | `_ref/WEAPON-ITEM-MATRIX.md` | MISSING | parse `*/Settings` ModuleScripts with the data_schemas extractors; discover roots by schema, not by name | no | M |
+| P1-8 | `_ref/WEAPON-ITEM-MATRIX.md` | DONE | None (`data_schemas.py:build_item_matrix`, `WEAPON-ITEM-MATRIX.md`, MCP `lookup(section="items")` & `get_feature_brief`) | no | M |
 | P2-9 | `_ref/LIGHTING-FX.md` | MISSING | exporter reads only Value/Configuration under Lighting; needs property and Atmosphere/PostEffect capture | yes | M-L |
 | P2-10 | `--merge-snapshots` | MISSING | merge layer for manifests and sources, conflict policy, `observedInPlaceIds` | no (Live needs a place tag) | L |
 | P2-11 | `--install-mcp <parent-dir>` | DONE | None (`potassium_rojo_tui.rs:391`, DEV.md) | no | S |

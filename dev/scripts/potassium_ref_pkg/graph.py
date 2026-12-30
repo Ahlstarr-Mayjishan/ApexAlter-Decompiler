@@ -15,7 +15,7 @@ from .prompts import build_prompts
 from .argtypes import (PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, FORWARD_VIA, WRAPPER_VIA, PARAM_USAGE_VIA,
                        merge_payload_keys, merge_slot_types)
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
-from .data_schemas import build_data_schemas
+from .data_schemas import build_data_schemas, build_item_matrix
 from .knowledge import build_app_state, build_areas, build_player_data, detect_library, summarize_libraries
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
@@ -1088,6 +1088,7 @@ def build_graph(export, watch, previous, spy_events=None):
     mech_tables = [table for table in mech_tables if table["id"] not in clone_set]
     mech_tables.sort(key=lambda x: (x["isLibrary"], -x["entries"], x["logicalPath"], x["id"]))
     data_schemas = build_data_schemas(export, mech_tables)
+    item_matrix = build_item_matrix(export, clone_set, _is_library_node)
     pitfalls_list = []
     for node in export.scripts:
         if node.id in clone_set or _is_library_node(node):
@@ -1146,7 +1147,7 @@ def build_graph(export, watch, previous, spy_events=None):
              "packets": packet_table["packets"], "packetEdges": packet_table["packetEdges"],
              "packetNote": packet_table["note"],
              "antiCheat": anti_cheat, "animationHooks": animation_hooks, "keybinds": keybinds, "prompts": prompts, "executionDomains": dict(sorted(domain_counts.items())),
-             "uiMap": ui_map, "actionMap": action_map, "dataSchemas": data_schemas, "pitfalls": pitfalls_list[:80],
+             "uiMap": ui_map, "actionMap": action_map, "dataSchemas": data_schemas, "itemMatrix": item_matrix, "pitfalls": pitfalls_list[:80],
              "moduleCalls": all_module_calls, "flows": flows,
              "verifiedLiveFlows": verified_live_flows_summary,
              "dedup": {"runtimeClones": len(clone_to_canonical), "canonicalMap": clone_to_canonical},

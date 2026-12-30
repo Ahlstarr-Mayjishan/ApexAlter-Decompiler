@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from urllib.parse import quote
 from .analyzer import _clean_inline
-from .data_schemas import attribute_pages, attribute_sections, attribute_summary, render_data_schemas_markdown, render_ui_tree_markdown, render_world_tree_markdown
+from .data_schemas import attribute_pages, attribute_sections, attribute_summary, render_data_schemas_markdown, render_item_matrix_markdown, render_ui_tree_markdown, render_world_tree_markdown
 from .diagrams import build_graphs_markdown
 from .brain_precompute import precompute
 from .feature_map import build_features, render_features_markdown
@@ -172,7 +172,7 @@ def bounded_preview(prefix, entries):
 
 
 _DEPTH_LABEL = {"analyzer": "phân tích riêng", "library-only": "chỉ nhận diện thư viện"}
-_OTHER_PAGES = ("GAME-BRAIN.md", "CHANGES.md", "WORLD-TREE.md", "ANTI-CHEAT-MAP.md", "ANIMATION-HOOKS.md", "KEYBINDS.md", "PROMPTS.md", "AGENT-QUICKSTART.md")
+_OTHER_PAGES = ("GAME-BRAIN.md", "CHANGES.md", "WORLD-TREE.md", "WEAPON-ITEM-MATRIX.md", "ANTI-CHEAT-MAP.md", "ANIMATION-HOOKS.md", "KEYBINDS.md", "PROMPTS.md", "AGENT-QUICKSTART.md")
 
 
 def render_readme(directory, graph):
@@ -1272,6 +1272,10 @@ def render(directory, export, graph, hashes):
     write_file(directory, "PROMPTS.md", pr_main)
     for pr_name, pr_text in sorted(pr_pages.items()):
         write_file(directory, pr_name, pr_text)
+    im_main, im_pages = render_item_matrix_markdown(graph.get("itemMatrix") or {}, md, quote, shorten_path, bounded_preview)
+    write_file(directory, "WEAPON-ITEM-MATRIX.md", im_main)
+    for im_name, im_text in sorted(im_pages.items()):
+        write_file(directory, im_name, im_text)
     render_readme(directory, graph)
     # Clean the typed object (names in strings and keys, known UserId numbers) so graph.json and query.sqlite share it.
     graph = privacy.active().scrub_obj(graph)
@@ -1285,7 +1289,7 @@ def render(directory, export, graph, hashes):
     write_query_sqlite(directory, graph, graph_raw)
     write_file(directory, "hashes.json", json_bytes(hashes))
     write_file(directory, "PATH-MAP.tsv", path_map_tsv(export))
-    for name in ("README.md", "INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "ANIMATION-HOOKS.md", "KEYBINDS.md", "PROMPTS.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md", "FEATURES.md"):
+    for name in ("README.md", "INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WEAPON-ITEM-MATRIX.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "ANIMATION-HOOKS.md", "KEYBINDS.md", "PROMPTS.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md", "FEATURES.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     expected = {node.readable for node in export.scripts}

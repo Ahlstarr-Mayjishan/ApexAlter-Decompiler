@@ -2380,6 +2380,64 @@ class GameRefIndex:
         return {"query": query, "total": len(rows), "returned": len(selected), "rows": selected,
                 "kindCounts": table.get("kindCounts", {}), "instanceCount": table.get("instanceCount", 0)}
 
+    def get_item_matrix(self, query: str = "", limit: int = 40) -> dict:
+        """Per-item/weapon config matrices discovered by shared field schema across sibling or `*/<Config>` ModuleScripts."""
+        matrix = self._meta("itemMatrix", {}) or {}
+        groups = matrix.get("groups") or []
+        q = query.strip().lower()
+        lim = max(1, min(int(limit), 100))
+        if not q:
+            rows = [
+                {"group": g["root"], "layout": g["layout"], "name": it["name"], "logicalPath": it["logicalPath"],
+                 "readableFile": it.get("readableFile"), "values": it.get("values") or {}}
+                for g in groups for it in (g.get("items") or [])
+            ]
+            selected = rows[:lim]
+            return {
+                "query": query,
+                "groupCount": len(groups),
+                "total": len(rows),
+                "returned": len(selected),
+                "groups": [{"root": g["root"], "layout": g["layout"], "itemCount": g["itemCount"], "columns": g["columns"]} for g in groups],
+                "items": selected,
+            }
+        # Rank named item matches (exact, then prefix/substring on item name) ahead of root/field/value matches.
+        ranked = []
+        matched_groups = set()
+        for g in groups:
+            g_hay = f"{g['root']} {g['layout']} {' '.join(g.get('columns') or [])}".lower()
+            for it in g.get("items") or []:
+                nm = it["name"].lower()
+                if nm == q:
+                    rank = 0
+                elif nm.startswith(q):
+                    rank = 1
+                elif q in nm:
+                    rank = 2
+                elif q in g_hay or q in json.dumps(it.get("values") or {}, ensure_ascii=False).lower():
+                    rank = 3
+                else:
+                    continue
+                matched_groups.add((g["root"], g["layout"]))
+                ranked.append((rank, it["name"].lower(), g["root"], {
+                    "group": g["root"], "layout": g["layout"], "name": it["name"], "logicalPath": it["logicalPath"],
+                    "readableFile": it.get("readableFile"), "values": it.get("values") or {},
+                }))
+        ranked.sort(key=lambda t: (t[0], t[1], t[2]))
+        rows = [t[3] for t in ranked]
+        selected = rows[:lim]
+        return {
+            "query": query,
+            "groupCount": len(matched_groups),
+            "total": len(rows),
+            "returned": len(selected),
+            "groups": [
+                {"root": g["root"], "layout": g["layout"], "itemCount": g["itemCount"], "columns": g["columns"]}
+                for g in groups if (g["root"], g["layout"]) in matched_groups
+            ],
+            "items": selected,
+        }
+
     def get_animation_hooks(self, query: str = "", limit: int = 40) -> dict:
         """Animation marker/keyframe hooks: script, line, marker name, animation, first remote or call in the handler."""
         hooks = self._meta("animationHooks", []) or []
@@ -2707,6 +2765,12 @@ class GameRefIndex:
                     break
         actions.sort()
 
+        # item/weapon config matrix rows
+        items_hit = (self.get_item_matrix(q, 6).get("items") or []) if q else []
+        for it in items_hit:
+            if it.get("logicalPath"):
+                script_paths.add(it["logicalPath"])
+
         # source slices: server-side listeners first, then sends
         slices = []
         seen_sites = set()
@@ -2727,7 +2791,8 @@ class GameRefIndex:
             "remotes": len(remotes), "packets": len(packets), "verifiedLiveFlows": len(live_flows), "flows": len(flows),
             "stateBusAttributes": len(state_bus["attributes"]), "stateBusTags": len(state_bus["tags"]),
             "antiCheat": anti_total, "runtimeSnapshots": len(runtime), "scripts": len(script_paths),
-            "sourceSlices": len(slices), "pitfalls": len(pit), "features": len(features), "actions": len(actions), "truncated": False,
+            "sourceSlices": len(slices), "pitfalls": len(pit), "features": len(features), "actions": len(actions),
+            "items": len(items_hit), "truncated": False,
         }
         if not any(coverage[k] for k in coverage if k != "truncated"):
             return {
@@ -2747,14 +2812,19 @@ class GameRefIndex:
         result = {
             "query": query, "matched": True, "features": features, "actions": actions, "remotes": remotes, "packets": packets, "verifiedLiveFlows": live_flows,
             "flows": flows, "stateBus": state_bus, "antiCheat": anti, "runtimeSnapshots": runtime, "scripts": scripts,
-            "sourceSlices": slices, "pitfalls": pit, "coverage": coverage, "next": nxt[:3],
+            "sourceSlices": slices, "pitfalls": pit,
+            **({"items": items_hit} if items_hit else {}),
+            "coverage": coverage, "next": nxt[:3],
         }
 
         def lists():
-            return [
+            base_lists = [
                 (result, "flows"), (result, "antiCheat"), (state_bus, "attributes"), (state_bus, "tags"), (result, "runtimeSnapshots"),
                 (result, "verifiedLiveFlows"), (result, "packets"), (result, "remotes"), (result, "scripts"), (result, "actions"), (result, "features"),
             ]
+            if "items" in result:
+                base_lists.insert(5, (result, "items"))
+            return base_lists
 
         def mark():
             coverage["truncated"] = True
