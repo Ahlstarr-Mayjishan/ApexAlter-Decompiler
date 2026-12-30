@@ -55,7 +55,7 @@ and a real DisplayName reached `WORLD-TREE` in a user export.
 | Item | Verdict | Reason / next step |
 |---|---|---|
 | MCP tool surface and schema text too large for clients with small tool-schema budgets | DONE | Measured 2026-12-19: 14 tools, 14,870 B. Budget pinned by the `TOOLS_LIST_MAX_BYTES` test (16,000 B). `render.MCP_VISIBLE_TOOLS` stays pinned |
-| Live-fusion helpers kept byte-identical in `potassium_ref_pkg/surface.py` and `potassium_ref_query_pkg/index.py` | ADOPT | Move them to one module embedded in both bundles (both lists in `dev/src/bin/tui/reference.rs`), import it from both packages and replace the parity test with an embed test |
+| Live-fusion helpers kept byte-identical in `potassium_ref_pkg/surface.py` and `potassium_ref_query_pkg/index.py` | DONE | Extracted into `dev/scripts/live_fusion.py` and embedded in both bundles in `dev/src/bin/tui/reference.rs` (`tests/embed_list.py` pins both entries) |
 | Live Mode rebuilds the whole graph (~40 s) when new scripts arrive | DEFERRED | Already evaluated (see AGENTS.md: incremental `build_graph`); real incrementality needs a dependency-graph rewrite of the resolve passes. A cheaper option is to coalesce new-script rebuilds behind a longer debounce |
 | Cross-file arg typing through ModuleScript/`require`/OOP wrappers | REJECTED unless new evidence | Wave 14 typed 0 extra slots on 3 games (branch `claude/wave14-rejected`); re-open only after classifying unknown slots on 2+ games shows this shape |
 | `packets.py` misses hand-written buffer codecs | NEEDS AUDIT | No measured impact yet; count undecoded buffer remotes on 2+ games before designing rules |

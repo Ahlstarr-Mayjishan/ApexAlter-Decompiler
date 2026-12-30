@@ -397,6 +397,12 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
     low_readability = []
     missing_or_fallback = []
     per_script_health = {}
+    rt_scored = 0
+    rt_exact = 0
+    rt_score_sum = 0.0
+    rt_fn_exact = 0
+    rt_fn_total = 0
+    rt_conf = defaultdict(int)
 
     for node in export.scripts:
         # Failed exports may contain the same bytes as a valid script.
@@ -407,10 +413,22 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         h = sem["health"]
         ctx = script_context(node)
         is_lib = is_library_fn(node)
-        per_script_health[node.id] = {**h, "context": ctx, "isLibrary": is_lib}
+        h_entry = {**h, "context": ctx, "isLibrary": is_lib}
+        if isinstance(node.roundtrip, dict):
+            h_entry["roundTrip"] = node.roundtrip
+        per_script_health[node.id] = h_entry
 
         if node.id in clone_set:
             continue
+
+        if isinstance(node.roundtrip, dict):
+            rt_scored += 1
+            rt_score_sum += float(node.roundtrip["score"])
+            if float(node.roundtrip["score"]) >= 1.0:
+                rt_exact += 1
+            rt_conf[node.roundtrip["confidence"]] += 1
+            rt_fn_exact += int(node.roundtrip.get("functionsExact", 0))
+            rt_fn_total += int(node.roundtrip.get("functionsTotal", 0))
 
         provenance_counts[h["provenance"]] += 1
         total_anon += h["anonLocals"]
@@ -613,6 +631,15 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         "lowReadabilityCritical": low_readability[:40],
         "perScript": per_script_health,
     }
+    if rt_scored:
+        decompile_health["roundTrip"] = {
+            "scoredScripts": rt_scored,
+            "exactScripts": rt_exact,
+            "meanScore": round(rt_score_sum / rt_scored, 4),
+            "confidenceCounts": dict(sorted(rt_conf.items())),
+            "functionsExact": rt_fn_exact,
+            "functionsTotal": rt_fn_total,
+        }
     physics_mutators = []
     for prop, roles in sorted(physics_bus.items()):
         for r in ("writes", "reads"):

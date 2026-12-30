@@ -746,6 +746,15 @@ def render(directory, export, graph, hashes):
             + (f"; {md(prov_s)}" if prov_s else "")
             + f"){polish_hint}.\n"
         )
+        rt_meta = health.get("roundTrip")
+        if isinstance(rt_meta, dict) and rt_meta.get("scoredScripts"):
+            rt_conf_s = ", ".join(f"{k}={v}" for k, v in (rt_meta.get("confidenceCounts") or {}).items())
+            brain += (
+                f"- **Round-trip verification**: {rt_meta.get('exactScripts', 0)}/{rt_meta.get('scoredScripts', 0)} scored scripts exact "
+                f"(mean score **{rt_meta.get('meanScore', 0)}**, functions exact {rt_meta.get('functionsExact', 0)}/{rt_meta.get('functionsTotal', 0)}"
+                + (f"; confidence {md(rt_conf_s)}" if rt_conf_s else "")
+                + ").\n"
+            )
     brain += (
         "- **Workspace layout**: read human-named scripts under `_ref/readable/...` (`src/n*/` uses short Rojo node IDs to prevent Windows `MAX_PATH` overflow).\n"
     )

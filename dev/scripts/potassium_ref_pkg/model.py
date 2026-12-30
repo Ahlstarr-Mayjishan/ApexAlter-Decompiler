@@ -362,6 +362,7 @@ class Node:
     text: str | None = None
     sha: str | None = None
     missing: bool = False
+    roundtrip: dict | None = None
 
     @property
     def logical(self):
@@ -369,6 +370,9 @@ class Node:
 
 
 LIVE_EVIDENCE_MAX_BYTES = 2 * 1024 * 1024
+ROUNDTRIP_REPORT_MAX_BYTES = 16 * 1024 * 1024
+_RT_CONFIDENCES = frozenset({"high", "medium", "low", "none"})
+_RT_WINNER_RE = re.compile(r"^[A-Za-z0-9_+-]{1,32}$")
 
 
 ORPHAN_DIR = "_Unparented"
@@ -524,7 +528,71 @@ class Export:
                 self.stamps[path] = (info.st_size, info.st_mtime_ns)
             node.raw, node.text, node.sha = loaded[path]
             node.missing = node.status in {"failed", "missing", "unavailable"} or node.raw == b"-- Source unavailable in export.\n"
+        self._load_roundtrip_report()
         self.allocate_paths()
+
+    def _load_roundtrip_report(self):
+        """Attach optional `luau_roundtrip.py export` scores/confidence (`roundtrip.json`) to script nodes."""
+        candidates = [self.root / "roundtrip.json"]
+        if self.root.name.startswith("gen-"):
+            candidates.append(self.root.parent / "_stage" / "roundtrip.json")
+        for path in candidates:
+            try:
+                if not path.is_file() or path.is_symlink() or path.stat().st_size > ROUNDTRIP_REPORT_MAX_BYTES:
+                    continue
+                data = json.loads(path.read_bytes().decode("utf-8-sig"))
+            except (OSError, ValueError, UnicodeError):
+                continue
+            if not isinstance(data, dict) or data.get("schema") != "luau-roundtrip/1":
+                continue
+            rows = data.get("scripts")
+            if not isinstance(rows, list):
+                continue
+            by_sha, by_logical = {}, {}
+            for row in rows[:50_000]:
+                if not isinstance(row, dict):
+                    continue
+                raw_score = row.get("selectedScore", row.get("bestScore"))
+                if not isinstance(raw_score, (int, float)) or isinstance(raw_score, bool) or not 0.0 <= float(raw_score) <= 1.0:
+                    continue
+                conf = row.get("selectedConfidence")
+                if conf not in _RT_CONFIDENCES:
+                    conf = "high" if float(raw_score) >= 1.0 else ("medium" if float(raw_score) >= 0.9 else ("low" if float(raw_score) >= 0.6 else "none"))
+                merged = row.get("merged") if isinstance(row.get("merged"), dict) else None
+                winner = "merged" if (merged and merged.get("swapped")) else str(row.get("best") or "")
+                fns = row.get("functions") if isinstance(row.get("functions"), list) else []
+                rec = {
+                    "score": round(float(raw_score), 4),
+                    "confidence": conf,
+                    "functionsTotal": len(fns),
+                    "functionsExact": sum(
+                        1 for fn in fns
+                        if isinstance(fn, dict) and isinstance(fn.get("score"), (int, float)) and not isinstance(fn.get("score"), bool) and float(fn["score"]) >= 1.0
+                    ),
+                }
+                if _RT_WINNER_RE.match(winner):
+                    rec["winner"] = winner
+                sc = row.get("scoredContent") if isinstance(row.get("scoredContent"), dict) else {}
+                sel_sha = sc.get("merged") if isinstance(sc.get("merged"), str) else None
+                if not sel_sha and isinstance(sc.get("candidates"), list) and isinstance(row.get("best"), str):
+                    for pair in sc["candidates"]:
+                        if isinstance(pair, list) and len(pair) == 2 and pair[0] == row["best"] and isinstance(pair[1], str):
+                            sel_sha = pair[1]
+                            break
+                if isinstance(sel_sha, str) and len(sel_sha) == 64:
+                    by_sha.setdefault(sel_sha, rec)
+                rpath = row.get("robloxPath")
+                if isinstance(rpath, str) and rpath.strip():
+                    norm = normalize_logical_path(self.privacy.scrub(rpath.replace(".", "/")).strip("/"))
+                    if norm:
+                        by_logical.setdefault(norm.lower(), rec)
+            if not by_sha and not by_logical:
+                return
+            for node in self.scripts:
+                if node.missing:
+                    continue
+                node.roundtrip = (by_sha.get(node.sha) if node.sha else None) or by_logical.get(node.logical.lower())
+            return
 
     def allocate_paths(self):
         directories = {None: ()}

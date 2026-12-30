@@ -97,6 +97,10 @@ const ANALYZER_PKG_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../../scripts/potassium_ref_pkg/data_schemas.py"),
     ),
     (
+        "potassium_ref_pkg/live_fusion.py",
+        include_bytes!("../../../scripts/live_fusion.py"),
+    ),
+    (
         "potassium_ref_pkg/surface.py",
         include_bytes!("../../../scripts/potassium_ref_pkg/surface.py"),
     ),
@@ -146,6 +150,10 @@ const QUERY_PKG_FILES: &[(&str, &[u8])] = &[
     (
         "potassium_ref_query_pkg/diff_engine.py",
         include_bytes!("../../../scripts/potassium_ref_query_pkg/diff_engine.py"),
+    ),
+    (
+        "potassium_ref_query_pkg/live_fusion.py",
+        include_bytes!("../../../scripts/live_fusion.py"),
     ),
     (
         "potassium_ref_query_pkg/index.py",
