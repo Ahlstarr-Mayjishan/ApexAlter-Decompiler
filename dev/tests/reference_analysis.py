@@ -5369,6 +5369,110 @@ class Wave20PrivacyTests(unittest.TestCase):
             self.assertEqual(words, set(pv.DISPLAY_STOPLIST), (luau_path.name, sorted(words ^ set(pv.DISPLAY_STOPLIST))))
 
 
+class ItemMatrixTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix="potassium-im-"))
+        self.fixture = Fixture(self.base / "export")
+
+    def tearDown(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def test_item_matrix_discovers_by_schema_rejects_lookalikes_and_serves_mcp(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import mcp as mcp_mod
+
+        # 1. Neutral folder & child leaf names (`Catalog/<Item>/Spec`): discovered purely by shared schema.
+        self.fixture.nodes.append(dict(id="cat_dir", name="Catalog", className="Folder", parentId="specials"))
+        for idx, (iname, dmg, rate, rar) in enumerate((("Katana", 45, 0.4, "Epic"), ("Spear", 38, 0.55, "Rare"), ("Hammer", 70, 0.9, "Legendary"))):
+            fid = f"item_f_{idx}"
+            self.fixture.nodes.append(dict(id=fid, name=iname, className="Folder", parentId="cat_dir"))
+            self.fixture.add(
+                f"spec_{idx}", "Spec", fid,
+                f'return {{\n\tDamage = {dmg},\n\tCooldown = {rate},\n\tRarity = "{rar}",\n\tIcon = "rbxassetid://123",\n}}\n',
+                "ModuleScript",
+            )
+
+        # 2. Direct sibling modules (`Registry/<Entry>`) using `local cfg = {}` + field assignments.
+        self.fixture.nodes.append(dict(id="reg_dir", name="Registry", className="Folder", parentId="specials"))
+        for idx, (ename, cost, tier) in enumerate((("Potion", 50, 1), ("Elixir", 180, 2), ("Tonic", 95, 1))):
+            self.fixture.add(
+                f"reg_{idx}", ename, "reg_dir",
+                f'local cfg = {{\n\tPrice = {cost},\n}}\ncfg.Tier = {tier}\ncfg.StackLimit = 10\nreturn cfg\n',
+                "ModuleScript",
+            )
+
+        # 3. Adversarial negative #1: folder named `Weapons` with code/OOP ModuleScripts -> must NOT become a matrix.
+        self.fixture.nodes.append(dict(id="fake_weap", name="Weapons", className="Folder", parentId="specials"))
+        for idx, wname in enumerate(("Sword", "Bow", "Axe")):
+            self.fixture.add(
+                f"fake_w_{idx}", wname, "fake_weap",
+                'local W = { Damage = 10, Cooldown = 1 }\nfunction W.Swing(self)\n\treturn self.Damage\nend\nreturn W\n',
+                "ModuleScript",
+            )
+
+        # 4. Adversarial negative #2: folder named `Items` with 3 pure-data tables that share NO schema -> rejected.
+        self.fixture.nodes.append(dict(id="disjoint_dir", name="Items", className="Folder", parentId="specials"))
+        for idx, (dname, body) in enumerate((
+            ("One", "return { Alpha = 1, Beta = 2 }\n"),
+            ("Two", "return { Gamma = 3, Delta = 4 }\n"),
+            ("Three", "return { Epsilon = 5, Zeta = 6 }\n"),
+        )):
+            self.fixture.add(f"dis_{idx}", dname, "disjoint_dir", body, "ModuleScript")
+
+        graph = self.fixture.write().graph()
+        matrix = graph["itemMatrix"]
+        roots = {(g["root"], g["layout"]): g for g in matrix["groups"]}
+        self.assertEqual(set(roots), {
+            ("ReplicatedStorage/Movement/Specials/Catalog", "*/Spec"),
+            ("ReplicatedStorage/Movement/Specials/Registry", "*"),
+        })
+        cat_grp = roots[("ReplicatedStorage/Movement/Specials/Catalog", "*/Spec")]
+        self.assertEqual(cat_grp["itemCount"], 3)
+        self.assertEqual(set(cat_grp["columns"]), {"Cooldown", "Damage", "Rarity"})
+        self.assertNotIn("Icon", cat_grp["columns"])
+
+        page = (self.fixture.root / "_ref/WEAPON-ITEM-MATRIX.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(page.encode("utf-8")), ref.PAGE_BYTES)
+        self.assertIn("Katana", page)
+        self.assertNotIn("Fake", page)
+        self.assertNotIn("Weapons", page)
+
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            res_all = mcp_mod._dispatch_tool(idx, "lookup", {"section": "items"})
+            self.assertFalse(idx._full_loaded, "items lookup must stay on query.sqlite")
+            self.assertEqual(res_all["groupCount"], 2)
+            self.assertEqual(res_all["total"], 6)
+            res_one = mcp_mod._dispatch_tool(idx, "lookup", {"section": "items", "query": "katana", "limit": 1})
+            self.assertEqual(res_one["items"][0]["name"], "Katana")
+            self.assertEqual(res_one["items"][0]["values"]["Damage"], "45")
+            brief = mcp_mod._dispatch_tool(idx, "get_feature_brief", {"query": "Katana"})
+            self.assertTrue(brief["matched"])
+            self.assertEqual(brief["items"][0]["name"], "Katana")
+        finally:
+            if idx._db is not None:
+                idx._db.close()
+
+    def test_item_matrix_overflow_pagination_stays_within_page_budget(self):
+        self.fixture.nodes.append(dict(id="big_dir", name="Armory", className="Folder", parentId="specials"))
+        for i in range(140):
+            self.fixture.add(
+                f"arm_{i:03d}", f"GearItem_{i:03d}_WithLongDescriptiveName", "big_dir",
+                f'return {{\n\tDamage = {10 + i},\n\tRange = {20 + i},\n\tWeight = {5 + (i % 9)},\n\tTier = "Rank_{i % 5}",\n}}\n',
+                "ModuleScript",
+            )
+        self.fixture.write().graph()
+        ref_dir = self.fixture.root / "_ref"
+        main_page = ref_dir / "WEAPON-ITEM-MATRIX.md"
+        self.assertLessEqual(main_page.stat().st_size, ref.PAGE_BYTES)
+        overflow = list((ref_dir / "itemmatrix").glob("page-*.md"))
+        self.assertGreaterEqual(len(overflow), 1)
+        for p in overflow:
+            self.assertLessEqual(p.stat().st_size, ref.PAGE_BYTES)
+
+
 def main():
     global QA
     parser = argparse.ArgumentParser()
@@ -5377,7 +5481,7 @@ def main():
     args = parser.parse_args()
     QA = args.report.parent.resolve()
     QA.mkdir(parents=True, exist_ok=True)
-    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests), unittest.defaultTestLoader.loadTestsFromTestCase(RenderFixTests), unittest.defaultTestLoader.loadTestsFromTestCase(RemoteSignatureTests), unittest.defaultTestLoader.loadTestsFromTestCase(Wave20PrivacyTests)])
+    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests), unittest.defaultTestLoader.loadTestsFromTestCase(RenderFixTests), unittest.defaultTestLoader.loadTestsFromTestCase(RemoteSignatureTests), unittest.defaultTestLoader.loadTestsFromTestCase(Wave20PrivacyTests), unittest.defaultTestLoader.loadTestsFromTestCase(ItemMatrixTests)])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     report = {"toolSha256": hashlib.sha256((ROOT / "scripts/potassium_ref.py").read_bytes()).hexdigest(),
               "pythonVersion": sys.version.split()[0], "testsRun": result.testsRun, "failures": len(result.failures), "errors": len(result.errors), "success": result.wasSuccessful()}

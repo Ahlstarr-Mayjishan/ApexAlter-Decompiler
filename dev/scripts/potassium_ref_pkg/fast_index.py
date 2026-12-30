@@ -107,6 +107,7 @@ def write_query_sqlite(stage: Path, graph: dict, graph_bytes: bytes) -> Path:
             "comparisonSkipped",
             "comparisonSource",
             "dataSchemas",
+            "itemMatrix",
             "decompileHealth",
             "dedup",
             "executionDomains",
