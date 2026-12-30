@@ -253,6 +253,7 @@ class Proto:
     # no NEWCLOSURE/DUPCLOSURE creates it: the compiler inlined every call (-O2) or dropped the code
     # that would create it as dead, and kept the body, so the bytecode gives no place to put it
     uncreated: bool = False
+    code_offset: int = 0
 
 
 @dataclass
@@ -360,6 +361,7 @@ def _parse_proto(
         if types_version:
             types = _parse_typeinfo(r.take(r.varint()), types_version, userdata)
     size_code = r.varint()
+    code_offset = r.pos
     code = list(struct.unpack(f"<{size_code}I", r.take(size_code * 4)))
     consts = _read_constants(r, r.varint(), strings)
     children = [r.varint() for _ in range(r.varint())]
@@ -385,7 +387,20 @@ def _parse_proto(
                 raise DecodeError("unknown feedback slot kind")
     if version >= 12 and flags & LPF_INLINABLE:
         r.varint(max_bytes=10)
-    return Proto(index, num_params, nups, is_vararg, code, consts, children, line, name, types, upvalue_names=upvalue_names)
+    return Proto(
+        index,
+        num_params,
+        nups,
+        is_vararg,
+        code,
+        consts,
+        children,
+        line,
+        name,
+        types,
+        upvalue_names=upvalue_names,
+        code_offset=code_offset,
+    )
 
 
 def parse(data: bytes, roblox_encoded: bool | None = None) -> Chunk:
@@ -471,15 +486,77 @@ def _resolve_upvalues(protos: list[Proto], captures: dict[int, tuple[int, list[s
                 p.flow[i] = head + _UPVALUE_SLOT.sub(lambda m, proto=p: resolve_slot(proto, m), "@" + operands)
 
 
+ROBLOX_ENCODE = 227  # client bytes are op * 227 mod 256
+ROBLOX_DECODE = 203  # 227 * 203 == 1 mod 256
+
+
+def _bad_ops(code: list[int], key: int) -> int:
+    """Count out-of-range opcodes or truncated AUX words under opcode multiplier ``key``."""
+    bad = 0
+    i, n = 0, len(code)
+    while i < n:
+        op = ((code[i] & 0xFF) * key) & 0xFF
+        if op >= len(OPS):
+            bad += 1
+            i += 1
+            continue
+        if op in AUX_OPS:
+            if i + 1 >= n:
+                bad += 1
+            i += 2
+        else:
+            i += 1
+    return bad
+
+
 def _ends_with_return(code: list[int], key: int) -> bool:
     return bool(code) and ((code[-1] & 0xFF) * key) & 0xFF == OP["RETURN"]
 
 
 def _detect_key(chunk: Chunk, roblox_encoded: bool | None) -> int:
     """203 undoes the Roblox client opcode encoding (op * 227); 1 is plain Luau."""
-    order = (203, 1) if roblox_encoded else (1, 203)
-    votes = {k: sum(_ends_with_return(p.code, k) for p in chunk.protos) for k in order}
-    return max(order, key=lambda k: votes[k])  # ties keep the hinted order
+    if roblox_encoded is False:
+        return 1
+    order = (ROBLOX_DECODE, 1) if roblox_encoded else (1, ROBLOX_DECODE)
+    scores = {
+        k: (sum(_ends_with_return(p.code, k) for p in chunk.protos), -sum(_bad_ops(p.code, k) for p in chunk.protos))
+        for k in order
+    }
+    return max(order, key=lambda k: scores[k])  # ties keep the hinted order
+
+
+def to_plain_bytecode(raw: bytes, roblox_encoded: bool | None = None) -> bytes:
+    """Unpack container (raw/Zstd/RSB1/scrambled-RSB1) and undo Roblox opcode encoding (* 203 mod 256)."""
+    data, _container = normalize(raw)
+    chunk = parse(data, roblox_encoded=roblox_encoded)
+    if any(_bad_ops(p.code, chunk.decode_key) for p in chunk.protos):
+        raise DecodeError("invalid opcode or truncated AUX word in bytecode")
+    if chunk.decode_key == 1:
+        return data
+    out = bytearray(data)
+    for p in chunk.protos:
+        i, n = 0, len(p.code)
+        while i < n:
+            pos = p.code_offset + i * 4
+            op = (out[pos] * chunk.decode_key) & 0xFF
+            out[pos] = op
+            i += 2 if op in AUX_OPS else 1
+    return bytes(out)
+
+
+def encode_roblox_opcodes(plain: bytes) -> bytes:
+    """Encode plain Luau bytecode opcodes with the Roblox client multiplier (* 227 mod 256)."""
+    data = to_plain_bytecode(plain, roblox_encoded=False)
+    chunk = parse(data, roblox_encoded=False)
+    out = bytearray(data)
+    for p in chunk.protos:
+        i, n = 0, len(p.code)
+        while i < n:
+            pos = p.code_offset + i * 4
+            op = out[pos]
+            out[pos] = (op * ROBLOX_ENCODE) & 0xFF
+            i += 2 if op in AUX_OPS else 1
+    return bytes(out)
 
 
 def _const_token(c: object) -> str:

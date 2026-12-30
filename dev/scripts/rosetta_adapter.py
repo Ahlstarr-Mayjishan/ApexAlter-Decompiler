@@ -21,18 +21,8 @@ def run(cmd):
     return result.stdout
 
 
-def source(name, path, encoded):
-    if name == "tovek":
-        return run(["luau-lifter", path] + (["-e"] if encoded else []))
-    if name == "sunberry":
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "result.luau"
-            run(["sunberry", "decompile", "--strict", "-n", "script", "-e", "203" if encoded else "1",
-                 "-i", path, "-o", out])
-            return out.read_bytes()
-    if encoded:
-        raise ValueError("Fission.Batch adapter only supports vanilla input")
-    for line in run(["Fission.Batch", "--kind", "bytecode", "--no-ir", path]).splitlines():
+def _fission_batch(target: Path) -> bytes | None:
+    for line in run(["Fission.Batch", "--kind", "bytecode", "--no-ir", target]).splitlines():
         try:
             row = json.loads(line)
         except (ValueError, UnicodeError):
@@ -40,6 +30,37 @@ def source(name, path, encoded):
         if isinstance(row, dict) and row.get("status") == "success" and isinstance(row.get("output"), str):
             return row["output"].encode()
     return None
+
+
+def source(name, path, encoded):
+    if name == "tovek":
+        if encoded:
+            data, container = rt.normalize(path.read_bytes())
+            if container != "raw":
+                with tempfile.TemporaryDirectory() as tmp:
+                    unpacked = Path(tmp) / "input.luauc"
+                    unpacked.write_bytes(data)
+                    return run(["luau-lifter", unpacked, "-e"])
+        return run(["luau-lifter", path] + (["-e"] if encoded else []))
+    if name == "sunberry":
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = path
+            if encoded:
+                data, container = rt.normalize(path.read_bytes())
+                if container != "raw":
+                    inp = Path(tmp) / "input.luauc"
+                    inp.write_bytes(data)
+            out = Path(tmp) / "result.luau"
+            run(["sunberry", "decompile", "--strict", "-n", "script", "-e", "203" if encoded else "1",
+                 "-i", inp, "-o", out])
+            return out.read_bytes()
+    if encoded:
+        plain = rt.to_plain_bytecode(path.read_bytes(), roblox_encoded=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_path = Path(tmp) / "plain.luauc"
+            plain_path.write_bytes(plain)
+            return _fission_batch(plain_path)
+    return _fission_batch(path)
 
 
 def needs_recovery(chunk, binary):
@@ -74,8 +95,6 @@ def decompile(engine, path, encoded):
     compiler = Path(shutil.which("luau-compile") or "luau-compile")
     candidates = []
     for name in ENGINES:
-        if encoded and name == "fission":
-            continue
         try:
             body = source(name, path, encoded)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):

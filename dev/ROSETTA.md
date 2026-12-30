@@ -24,8 +24,9 @@ rosetta fidelity ./private-corpus --decompiler "apex=python -IB dev/scripts/rose
 ```
 
 Use apex, sunberry, tovek or fission before the input filename. Stdout is
-source only. Exit 3 indicates refusal. For Roblox-encoded dumps the ensemble
-uses Sunberry and Tovek only. Keep dumps offline. Fidelity measures structure
+source only. Exit 3 indicates refusal. For Roblox-encoded dumps the adapter
+unpacks any Zstd/RSB1 container and undoes the opcode multiplier before calling
+Fission.Batch, so all three engines participate. Keep dumps offline. Fidelity measures structure
 without running scripts. Never use external dumps as executable fixtures.
 
 Add one trusted deterministic program per `tests/regress.d/NNN-name.luau`.

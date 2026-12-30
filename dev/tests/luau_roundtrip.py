@@ -1694,5 +1694,49 @@ class UnreachedFunctions(unittest.TestCase):
             self.assertIsNotNone(got.get("candidateIndex"))
 
 
+@unittest.skipUnless(COMPILER, "luau-compile not found")
+class RobloxBytecodeDecoding(unittest.TestCase):
+    def test_roblox_opcodes_and_aux_words_roundtrip_to_identical_plain_bytes(self):
+        src = (
+            b'local RS = game:GetService("ReplicatedStorage")\n'
+            b"local function make(scale)\n"
+            b"\tlocal t = { a = 1, b = 2 }\n"
+            b"\treturn function(x)\n"
+            b'\t\tRS.Remotes.Ping:FireServer("tick", x * scale + t.a)\n'
+            b"\t\treturn t.b - x\n"
+            b"\tend\n"
+            b"end\n"
+            b"return make(3)(5)\n"
+        )
+        for level in (1, 2):
+            plain, err = rt.compile_source(COMPILER, src, level)
+            self.assertIsNone(err)
+            encoded = rt.encode_roblox_opcodes(plain)
+            self.assertNotEqual(encoded, plain)
+            self.assertEqual(rt.parse(encoded, roblox_encoded=True).decode_key, rt.ROBLOX_DECODE)
+            self.assertEqual(rt.parse(encoded, roblox_encoded=None).decode_key, rt.ROBLOX_DECODE)
+            self.assertEqual(rt.to_plain_bytecode(encoded, roblox_encoded=True), plain)
+            self.assertEqual(rt.to_plain_bytecode(encoded, roblox_encoded=None), plain)
+            # Plain bytes stay untouched even if caller passes roblox_encoded=True.
+            self.assertEqual(rt.to_plain_bytecode(plain, roblox_encoded=True), plain)
+        if sys.modules["bytecode_names_audit"]._zstd_backend():
+            raw_g2 = (NAMES_FIX / "sample-g2.bin").read_bytes()
+            scrambled = (NAMES_FIX / "sample-g2.rsb1-scrambled.bin").read_bytes()
+            self.assertEqual(rt.to_plain_bytecode(scrambled, roblox_encoded=True), raw_g2)
+
+    def test_truncated_aux_instruction_is_rejected(self):
+        src = b'return game:GetService("Players")\n'
+        plain, err = rt.compile_source(COMPILER, src, 1)
+        self.assertIsNone(err)
+        chunk = rt.parse(plain, roblox_encoded=False)
+        proto = chunk.protos[chunk.main]
+        # Corrupt the final RETURN word into GETIMPORT (an AUX opcode) with no trailing AUX word.
+        corrupt = bytearray(plain)
+        last_word = proto.code_offset + (len(proto.code) - 1) * 4
+        corrupt[last_word] = (rt.OP["GETIMPORT"] * rt.ROBLOX_ENCODE) & 0xFF
+        with self.assertRaises(rt.DecodeError):
+            rt.to_plain_bytecode(bytes(corrupt), roblox_encoded=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
