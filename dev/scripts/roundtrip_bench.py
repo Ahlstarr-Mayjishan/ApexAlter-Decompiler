@@ -346,7 +346,8 @@ def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> 
     lines = ["| source | " + " | ".join(cols) + " |", "|---|" + "---|" * len(cols)]
     for name, c in rows.items():
         lines.append(f"| {name} | " + " | ".join(str(c.get(k, 0)) for k in cols) + " |")
-    fn = (f"functions {totals.get('fn:total', 0)}, tied {totals.get('fn:tie', 0)}, none exact {totals.get('fn:noneExact', 0)}, "
+    fn = (f"functions {totals.get('fn:total', 0)}, tied {totals.get('fn:tie', 0)}, none exact {totals.get('fn:noneExact', 0)} "
+          f"({totals.get('fn:noneExactUncreated', 0)} of them functions the compiler kept but never creates: inlined at O2 or dead code), "
           f"all below 0.6 {totals.get('fn:allFar', 0)}, scripts improved by swaps "
           f"{totals.get('merged:improvedScripts', 0)}, functions swapped in {totals.get('merged:functionsSwapped', 0)}, "
           f"scripts with no exact output kept with the first (trusted) decompiler {totals.get('pick:trust', 0)}")  # fmt: skip
