@@ -82,11 +82,11 @@ class AdapterTests(unittest.TestCase):
     def test_recovery_signals(self):
         from types import SimpleNamespace
 
-        def chunk(calls, typed=False, named=False):
+        def chunk(calls, typed=False, named=False, version=14):
             proto = SimpleNamespace(tokens=["nc:move"] * calls,
                                     types=bench.rt.TypeInfo(params=["number"]) if typed else None,
                                     upvalue_names=["n"] if named else [])
-            return SimpleNamespace(protos=[proto])
+            return SimpleNamespace(protos=[proto], version=version)
 
         for typed, named, count, expected in [
             (False, False, 32, True), (False, False, 38, False),
@@ -95,8 +95,25 @@ class AdapterTests(unittest.TestCase):
             with patch.object(bench.rt, "parse", return_value=chunk(count)):
                 self.assertEqual(bench.needs_recovery(chunk(42, typed, named), b"compiled"), expected)
 
+        with patch.object(bench.rt, "parse", return_value=chunk(32)):
+            self.assertFalse(bench.needs_recovery(chunk(42, version=3), b"compiled"))
+            self.assertTrue(bench.needs_recovery(chunk(42, True, True, version=6), b"compiled"))
+
+    def test_nasty1313_full_run_guard(self):
+        data = dict(suite={"tier": "correct", "name": "rosetta-8", "hash": "full"},
+                    profiles=["O1g2+k663", "O2g1+k590"], sections=[{"id": "generated", "tests": [
+                        {"name": "nasty1321", "results": "pp"}, {"name": "nasty1313", "results": "pw"}
+                    ]}])
+        with self.assertRaisesRegex(ValueError, "nasty1313"):
+            bench.check_regression(data)
+        data["sections"][0]["tests"][1]["results"] = "pp"
+        bench.check_regression(data)
+        data["sections"][0]["tests"].pop()
+        with self.assertRaisesRegex(ValueError, "nasty1313"):
+            bench.check_regression(data)
+
     def test_nasty1321_guard(self):
-        data = dict(suite={"tier": "correct", "name": "rosetta-8"}, profiles=["O1g2+k663"],
+        data = dict(suite={"tier": "correct", "name": "rosetta-8", "hash": "quick-abc"}, profiles=["O1g2+k663"],
                     sections=[{"id": "generated", "tests": [{"name": "nasty1321", "results": "w"}]}])
         with self.assertRaisesRegex(ValueError, "nasty1321"):
             bench.check_regression(data)

@@ -59,10 +59,12 @@ def needs_recovery(chunk, binary):
     if before < 10:
         return False
     try:
-        after = methods(rt.parse(binary, roblox_encoded=False))
+        recompiled = rt.parse(binary, roblox_encoded=False)
     except rt.DecodeError:
         return True
-    return after * 10 < before * 9
+    # Different bytecode generations can lower the same call differently.
+    # Method counts alone cannot justify splicing across that boundary.
+    return chunk.version == recompiled.version and methods(recompiled) * 10 < before * 9
 
 
 def decompile(engine, path, encoded):
@@ -139,13 +141,16 @@ def check_regression(report):
     """Pin the historical behavioral failure independently of aggregate scores."""
     if report["suite"].get("tier") != "correct" or report["suite"].get("name") != "rosetta-8":
         return
-    profile = report["profiles"].index("O1g2+k663")
-    for section in report["sections"]:
-        if section["id"] == "generated":
-            for test in section["tests"]:
-                if test["name"] == "nasty1321" and test["results"][profile] == "p":
-                    return
-    raise ValueError("nasty1321 O1g2+k663 missing or failed")
+    required = {"nasty1321": "O1g2+k663"}
+    # The pinned quick sample skips the Luau 590 profile of nasty1313.
+    if not report["suite"]["hash"].startswith("quick-"):
+        required["nasty1313"] = "O2g1+k590"
+    generated = {test["name"]: test["results"] for section in report["sections"]
+                 if section["id"] == "generated" for test in section["tests"]}
+    for name, profile in required.items():
+        outcomes = dict(zip(report["profiles"], generated.get(name, "")))
+        if outcomes.get(profile) != "p":
+            raise ValueError(f"{name} {profile} missing or failed")
 
 
 def compare(base, head):
