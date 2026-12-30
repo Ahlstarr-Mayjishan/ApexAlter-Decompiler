@@ -53,6 +53,15 @@ jobs:
             git checkout -q FETCH_HEAD -- dev/bench
           fi
 
+      # dev/bench/ci/build_tool.sh still pins Fission to 518b9b2 (2026-12-12).
+      # Build the 2026-12-29 head instead: it gets more functions exact on
+      # both the bench and Roblox code.
+      - name: Fission pin (2026-12-29)
+        if: matrix.fission
+        run: |
+          sed -i 's/518b9b24bb4340370d56e6452e72f1e7d02be2f0/8d10085b8444c16e0643433c7a777f34896582e0/' dev/bench/ci/build_tool.sh
+          grep -q 8d10085b8444c16e0643433c7a777f34896582e0 dev/bench/ci/build_tool.sh
+
       - name: Rust toolchain
         if: matrix.rust
         run: |
