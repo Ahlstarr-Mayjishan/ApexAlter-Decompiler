@@ -5369,6 +5369,94 @@ class Wave20PrivacyTests(unittest.TestCase):
             self.assertEqual(words, set(pv.DISPLAY_STOPLIST), (luau_path.name, sorted(words ^ set(pv.DISPLAY_STOPLIST))))
 
 
+class RoundTripFusionTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix="potassium-rt-"))
+        self.fixture = Fixture(self.base / "export")
+
+    def tearDown(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def test_roundtrip_report_fuses_into_health_brain_and_mcp_and_shares_live_fusion(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_pkg import surface
+        from potassium_ref_query_pkg import index as index_mod
+        from potassium_ref_query_pkg import mcp as mcp_mod
+
+        self.assertIs(surface.merge_remote_signature, index_mod.merge_remote_signature)
+        self.assertIs(surface.fuse_live_timing, index_mod.fuse_live_timing)
+
+        src_a = "local M = {}\nfunction M.Add(a, b)\n\treturn a + b\nend\nreturn M\n"
+        src_b = "local x = 1\nprint(x)\n"
+        self.fixture.nodes.append(dict(id="plrs", name="Players", className="Players", parentId=None))
+        self.fixture.nodes.append(dict(id="plr1", name="SecretPlayer99", className="Player", parentId="plrs"))
+        self.fixture.nodes.append(dict(id="ps1", name="PlayerScripts", className="PlayerScripts", parentId="plr1"))
+        self.fixture.add("mod_math", "MathUtil", "specials", src_a, "ModuleScript")
+        self.fixture.add("cli_main", "ClientMain", "ps1", src_b, "LocalScript")
+        self.fixture.write()
+        sha_a = hashlib.sha256(src_a.encode("utf-8")).hexdigest()
+        rt_doc = {
+            "schema": "luau-roundtrip/1",
+            "totals": {"scored": 2},
+            "scripts": [
+                {
+                    "manifestIndex": 0,
+                    "robloxPath": "ReplicatedStorage.Specials.MathUtil",
+                    "best": "fission",
+                    "bestScore": 1.0,
+                    "selectedScore": 1.0,
+                    "selectedConfidence": "high",
+                    "merged": {"score": 1.0, "swapped": 1},
+                    "functions": [{"index": 0, "score": 1.0}, {"index": 1, "score": 1.0}],
+                    "scoredContent": {"bytecode": "0" * 64, "primary": True, "candidates": [["fission", sha_a]], "merged": sha_a},
+                },
+                {
+                    "manifestIndex": 1,
+                    "robloxPath": "Players.SecretPlayer99.PlayerScripts.ClientMain",
+                    "best": "tovek",
+                    "bestScore": 0.925,
+                    "selectedScore": 0.925,
+                    "selectedConfidence": "medium",
+                    "functions": [{"index": 0, "score": 0.925}],
+                    "scoredContent": {"bytecode": "1" * 64, "primary": True, "candidates": [["tovek", "f" * 64]], "merged": None},
+                },
+            ],
+        }
+        (self.fixture.root / "roundtrip.json").write_text(json.dumps(rt_doc), encoding="utf-8")
+        graph = self.fixture.graph()
+        rt_health = graph["decompileHealth"]["roundTrip"]
+        self.assertEqual(rt_health["scoredScripts"], 2)
+        self.assertEqual(rt_health["exactScripts"], 1)
+        self.assertAlmostEqual(rt_health["meanScore"], 0.9625)
+        self.assertEqual(rt_health["confidenceCounts"], {"high": 1, "medium": 1})
+        self.assertEqual(rt_health["functionsExact"], 2)
+        self.assertEqual(rt_health["functionsTotal"], 3)
+        self.assertNotIn("SecretPlayer99", (self.fixture.root / "_ref/graph.json").read_text(encoding="utf-8"))
+        brain_md = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(brain_md.encode("utf-8")), ref.PAGE_BYTES)
+        self.assertIn("Round-trip verification", brain_md)
+        self.assertNotIn("SecretPlayer99", brain_md)
+
+        idx = index_mod.GameRefIndex(self.fixture.root, fast=True)
+        try:
+            health_res = mcp_mod._dispatch_tool(idx, "lookup", {"section": "health"})
+            self.assertFalse(idx._full_loaded)
+            self.assertEqual(health_res["roundTrip"]["exactScripts"], 1)
+            brain_res = idx.get_game_brain()
+            self.assertEqual(brain_res["decompileHealth"]["roundTrip"]["scoredScripts"], 2)
+            dossier = mcp_mod._dispatch_tool(idx, "get_script", {"view": "dossier", "query": "MathUtil"})
+            self.assertEqual(dossier["health"]["roundTrip"], {
+                "score": 1.0, "confidence": "high", "winner": "merged", "functionsTotal": 2, "functionsExact": 2,
+            })
+            dossier_cli = mcp_mod._dispatch_tool(idx, "get_script", {"view": "dossier", "query": "ClientMain"})
+            self.assertEqual(dossier_cli["health"]["roundTrip"]["winner"], "tovek")
+            self.assertEqual(dossier_cli["health"]["roundTrip"]["confidence"], "medium")
+        finally:
+            if idx._db is not None:
+                idx._db.close()
+
+
 def main():
     global QA
     parser = argparse.ArgumentParser()
@@ -5377,7 +5465,7 @@ def main():
     args = parser.parse_args()
     QA = args.report.parent.resolve()
     QA.mkdir(parents=True, exist_ok=True)
-    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests), unittest.defaultTestLoader.loadTestsFromTestCase(RenderFixTests), unittest.defaultTestLoader.loadTestsFromTestCase(RemoteSignatureTests), unittest.defaultTestLoader.loadTestsFromTestCase(Wave20PrivacyTests)])
+    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests), unittest.defaultTestLoader.loadTestsFromTestCase(RenderFixTests), unittest.defaultTestLoader.loadTestsFromTestCase(RemoteSignatureTests), unittest.defaultTestLoader.loadTestsFromTestCase(Wave20PrivacyTests), unittest.defaultTestLoader.loadTestsFromTestCase(RoundTripFusionTests)])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     report = {"toolSha256": hashlib.sha256((ROOT / "scripts/potassium_ref.py").read_bytes()).hexdigest(),
               "pythonVersion": sys.version.split()[0], "testsRun": result.testsRun, "failures": len(result.failures), "errors": len(result.errors), "success": result.wasSuccessful()}

@@ -17,6 +17,11 @@ sys.dont_write_bytecode = True
 DEV = Path(__file__).resolve().parents[1]
 REFERENCE_RS = DEV / "src" / "bin" / "tui" / "reference.rs"
 PACKAGES = {"potassium_ref_pkg": "ANALYZER_PKG_FILES", "potassium_ref_query_pkg": "QUERY_PKG_FILES"}
+# Single-source modules in dev/scripts/ embedded into both bundles so build-time and query-time paths share one file.
+SHARED_MODULES = {
+    "potassium_ref_pkg/live_fusion.py": "live_fusion.py",
+    "potassium_ref_query_pkg/live_fusion.py": "live_fusion.py",
+}
 
 # A name entry is a tuple: ("<pkg>/<file>.py", include_bytes!("<path>"))
 ENTRY_RE = re.compile(
@@ -29,8 +34,8 @@ INCLUDE_RE = re.compile(r'include_bytes!\(\s*"([^"]+)"\s*\)')
 
 
 def expected_names(scripts_dir):
-    """All *.py directly inside each embedded package folder (non-recursive, no __pycache__)."""
-    names = set()
+    """All *.py directly inside each embedded package folder, plus shared modules embedded into both."""
+    names = set(SHARED_MODULES)
     for pkg in PACKAGES:
         folder = scripts_dir / pkg
         for path in folder.glob("*.py"):
@@ -66,12 +71,13 @@ def check(text, rs_dir, scripts_dir, extra_expected=()):
             + "\n".join(lines)
         )
 
-    # 2. Each listed entry must point at its own file, and that file must exist.
+    # 2. Each listed entry must point at its own file (or shared scripts/<mod>.py), and that file must exist.
     for name, rel in sorted(entries.items()):
         target = (rs_dir / rel).resolve()
-        expected = (scripts_dir / name).resolve()
+        expected_rel = SHARED_MODULES.get(name, name)
+        expected = (scripts_dir / expected_rel).resolve()
         if target != expected:
-            problems.append(f"{name} include_bytes! points to {rel}, expected scripts/{name}")
+            problems.append(f"{name} include_bytes! points to {rel}, expected scripts/{expected_rel}")
         elif not target.is_file():
             problems.append(f"{name} is listed but {target} does not exist (stale entry)")
     return problems
@@ -95,6 +101,13 @@ class EmbedListTests(unittest.TestCase):
         problems = check(text, REFERENCE_RS.parent, DEV / "scripts",
                          extra_expected=["potassium_ref_pkg/fake_module_not_real.py"])
         self.assertTrue(any("fake_module_not_real.py" in p for p in problems), problems)
+
+    def test_shared_live_fusion_is_embedded_in_both_bundles(self):
+        text = REFERENCE_RS.read_text(encoding="utf-8")
+        entries = {m.group("name"): m.group("path") for m in ENTRY_RE.finditer(text)}
+        for name, shared in SHARED_MODULES.items():
+            self.assertIn(name, entries)
+            self.assertEqual((REFERENCE_RS.parent / entries[name]).resolve(), (DEV / "scripts" / shared).resolve())
 
 
 def main():
