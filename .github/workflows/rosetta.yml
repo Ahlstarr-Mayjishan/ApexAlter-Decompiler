@@ -2,6 +2,7 @@ name: Rosetta
 on:
   pull_request:
     paths:
+      - 'dev/bench/**'
       - 'dev/scripts/**'
       - 'dev/tests/**'
       - '.github/workflows/rosetta.yml'
@@ -28,7 +29,6 @@ jobs:
       - uses: actions/checkout@v4
         if: matrix.tool != 'rosetta'
         with:
-          ref: 313410cdd88c78ba5c53efd49286c5ecc0fddddc
           sparse-checkout: dev/bench/ci
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -40,11 +40,6 @@ jobs:
           persist-credentials: false
       - if: matrix.tool == 'tovek'
         run: rustup toolchain install nightly-2026-06-15 --profile minimal --component rust-src --target wasm32-unknown-unknown
-      # Same Fission revision as roundtrip-ensemble.yml (2026-12-29).
-      - if: matrix.tool == 'fission'
-        run: |
-          sed -i 's/518b9b24bb4340370d56e6452e72f1e7d02be2f0/8d10085b8444c16e0643433c7a777f34896582e0/' dev/bench/ci/build_tool.sh
-          grep -q 8d10085b8444c16e0643433c7a777f34896582e0 dev/bench/ci/build_tool.sh
       - if: matrix.tool == 'fission'
         uses: jwlawson/actions-setup-cmake@v2
         with:
