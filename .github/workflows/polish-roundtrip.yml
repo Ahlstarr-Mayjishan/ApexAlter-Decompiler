@@ -1,0 +1,160 @@
+# Check that --polish keeps behaviour (dev/scripts/polish_roundtrip.py): Tovek's and Fission's
+# output for the bench corpus and Luau's conformance tests is polished, and every polished file
+# must compile to the same bytecode as before. Decompilers build and run on Linux; the polisher
+# is Windows-only (process.rs), so the check runs on Windows.
+name: Polish round-trip
+
+on:
+  push:
+    branches: [claude/polish-roundtrip*]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: polish-roundtrip-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build ${{ matrix.tool }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [luau, fission, tovek]
+        include:
+          - { tool: tovek, rust: nightly-2026-06-15, rust_extra: "--component rust-src --target wasm32-unknown-unknown" }
+          - { tool: fission, fission: true }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Bench files (master, else PR #9 branch)
+        run: |
+          if [[ ! -d dev/bench ]]; then
+            git fetch -q --depth 1 origin claude/decompiler-bench
+            git checkout -q FETCH_HEAD -- dev/bench
+          fi
+      - name: Rust toolchain
+        if: matrix.rust
+        run: rustup toolchain install ${{ matrix.rust }} --profile minimal ${{ matrix.rust_extra }}
+      - name: CMake 3.31 (Fission needs it)
+        if: matrix.fission
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: "3.31.6"
+      - name: Ninja (Fission)
+        if: matrix.fission
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build
+        run: bash dev/bench/ci/build_tool.sh "${{ matrix.tool }}" "$RUNNER_TEMP/src" "$RUNNER_TEMP/bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr-bin-${{ matrix.tool }}
+          path: ${{ runner.temp }}/bin
+          retention-days: 3
+
+  decompile:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Bench files (master, else PR #9 branch)
+        run: |
+          if [[ ! -d dev/bench ]]; then
+            git fetch -q --depth 1 origin claude/decompiler-bench
+            git checkout -q FETCH_HEAD -- dev/bench
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pr-bin-*
+          path: bin
+          merge-multiple: true
+      - name: Conformance tests from Luau 0.750
+        run: |
+          chmod -R +x bin
+          git init -q luau-src
+          git -C luau-src remote add origin https://github.com/luau-lang/luau.git
+          git -C luau-src fetch -q --depth 1 origin d87dca357ec377579c12e68651356f7d08fbedfb
+          git -C luau-src checkout -q FETCH_HEAD
+          python -I dev/bench/prepare_conformance.py luau-src conformance --luau bin/luau/luau
+      - name: Decompile at O1 and O2
+        run: |
+          mkdir -p decompiled/tovek decompiled/fission bc
+          for f in dev/bench/corpus/*.luau conformance/*.luau; do
+            stem="$(basename "$(dirname "$f")")__$(basename "$f" .luau)"
+            for o in 1 2; do
+              bin/luau/luau-compile --binary -O$o -g1 "$f" > "bc/${stem}__O$o.bin" || continue
+              timeout 10 bin/tovek/luau-lifter "bc/${stem}__O$o.bin" > "decompiled/tovek/${stem}__O$o.luau" 2>/dev/null || rm -f "decompiled/tovek/${stem}__O$o.luau"
+            done
+          done
+          timeout 600 bin/fission/Fission.Batch --kind bytecode --no-ir --out fission.jsonl bc || true
+          python -I - <<'PY'
+          import json, pathlib
+          for line in pathlib.Path("fission.jsonl").read_text("utf-8", "replace").splitlines():
+              try:
+                  rec = json.loads(line)
+              except ValueError:
+                  continue
+              if rec.get("status") == "success" and isinstance(rec.get("output"), str):
+                  stem = pathlib.Path(rec["path"]).stem
+                  pathlib.Path("decompiled/fission", stem + ".luau").write_text(rec["output"], "utf-8")
+          PY
+          ls decompiled/tovek | wc -l; ls decompiled/fission | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: decompiled
+          path: decompiled
+          retention-days: 3
+
+  check:
+    needs: decompile
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Bench files (master, else PR #9 branch)
+        run: |
+          if [[ ! -d dev/bench ]]; then
+            git fetch -q --depth 1 origin claude/decompiler-bench
+            git checkout -q FETCH_HEAD -- dev/bench
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: decompiled
+          path: decompiled
+      - name: Build the polisher
+        working-directory: dev
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          cargo +1.97.0 build --release --locked --bin potassium-rojo-tui
+      - name: Build Luau 0.750
+        run: bash dev/bench/ci/build_tool.sh luau "$RUNNER_TEMP/src" "$RUNNER_TEMP/bin"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Polished output compiles to the same bytecode
+        run: |
+          python -I dev/scripts/polish_roundtrip.py --polish-bin dev/target/release/potassium-rojo-tui.exe \
+            --luau-compile "$RUNNER_TEMP/bin/luau/luau-compile.exe" --input decompiled/tovek --input decompiled/fission \
+            --annotate-types --json polish-roundtrip.json | tee -a "$GITHUB_STEP_SUMMARY"

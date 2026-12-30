@@ -1,5 +1,6 @@
 """Unit tests for scripts/potassium_live.py (no executor, no game, no network beyond loopback)."""
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -122,21 +123,23 @@ class ReceiverStateTests(unittest.TestCase):
         self.out.mkdir()
         self.logs = []
         self.builds = []
+        self.diffs = []
         self.original = live.run_exe
         self.addCleanup(lambda: setattr(live, "run_exe", self.original))
         self.now = 100.0
 
-    def receiver(self, **kw):
+    def receiver(self, quiet=1.0, max_wait=15.0, **kw):
         def fake_exe(exe, args, log, capture=None):
             if args[0] == "--convert-native":
                 Path(args[3]).mkdir(parents=True)
                 self.builds.append(Path(args[2]))
             elif args[0] == "--diff" and capture is not None:
+                self.diffs.append((args[1].name, args[2].name))
                 live.write_atomic(capture, "REAL DIFF\n")
             return True
 
         live.run_exe = fake_exe
-        return live.LiveReceiver(self.base, self.out, "exe", 5, 1.0, 15.0, self.logs.append, **kw)
+        return live.LiveReceiver(self.base, self.out, "exe", 5, quiet, max_wait, self.logs.append, **kw)
 
     def tick(self, rx, seconds=0.5):
         self.now += seconds
@@ -152,6 +155,148 @@ class ReceiverStateTests(unittest.TestCase):
 
     def status_file(self):
         return json.loads((self.out / "live-status.json").read_text(encoding="utf-8"))
+
+    def test_restart_skips_unpublished_conversion_for_diff(self):
+        agent = FakeAgent(self.base)
+        self.first_build(agent, self.receiver())
+        (self.out / "gen-000002").mkdir()  # conversion interrupted before publishing status
+        agent.stream(1)
+        self.assertEqual(self.tick(self.receiver())["generation"], 3)
+        self.assertEqual(self.diffs, [("gen-000001", "gen-000003")])
+
+    def test_restart_without_valid_publication_never_guesses_baseline(self):
+        agent = FakeAgent(self.base)
+        self.first_build(agent, self.receiver())
+        live.write_atomic(self.out / "live-status.json", '{"generation":1,"workspace":"../other"}')
+        agent.stream(1)
+        self.assertEqual(self.tick(self.receiver())["generation"], 2)
+        self.assertEqual(self.diffs, [])
+
+    def test_restart_distinguishes_sessions_with_matching_prefixes(self):
+        agent = FakeAgent(self.base)
+        self.first_build(agent, self.receiver())
+        agent.start("aaaaaaaa-2222")
+        agent.stream(2)
+        agent.status("steady")
+        status = self.tick(self.receiver())
+        self.assertEqual(status["session"], "aaaaaaaa")
+        self.assertNotIn(agent.session, json.dumps(status))
+        self.assertEqual(status["reason"], "reset")
+        self.assertEqual(self.diffs, [])
+
+    def test_restart_reads_legacy_session_prefix(self):
+        agent = FakeAgent(self.base)
+        self.first_build(agent, self.receiver())
+        status = self.status_file()
+        status.pop("sessionDigest")
+        live.write_atomic(self.out / "live-status.json", json.dumps(status))
+        agent.stream(1)
+        self.assertEqual(self.tick(self.receiver())["reason"], "update")
+        self.assertEqual(self.diffs, [("gen-000001", "gen-000002")])
+
+    def test_restart_across_sessions_suppresses_diff(self):
+        agent = FakeAgent(self.base)
+        self.first_build(agent, self.receiver())
+        agent.start("bbbbbbbb-2222")
+        agent.stream(2)
+        agent.status("steady")
+        status = self.tick(self.receiver())
+        self.assertEqual(self.diffs, [])
+        self.assertEqual(status["reason"], "reset")
+        self.assertEqual(status["resets"], 1)
+
+    def test_duplicate_input_skips_conversion(self):
+        agent = FakeAgent(self.base)
+        agent.stream(1)
+        agent.status("steady")
+        rx = self.receiver()
+        self.assertEqual(self.tick(rx)["generation"], 1)
+        journal = self.base / "manifest.partial.jsonl"
+        journal.write_bytes(journal.read_bytes() * 2)
+        self.assertEqual(self.run_for(rx, 3), [])
+        self.assertEqual(len(self.builds), 1)
+        self.assertEqual(self.status_file()["generation"], 1)
+        agent.stream(1)
+        self.assertEqual(self.run_for(rx, 3)[0]["scripts"], 2)
+
+    def test_late_metadata_rebuilds_without_journal_append(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx, scripts=1)
+        meta = self.base / "manifest.json"
+        doc = json.loads(meta.read_text(encoding="utf8"))
+        doc["placeVersion"] = 42
+        meta.write_text(json.dumps(doc), encoding="utf8")
+        self.assertEqual([g["generation"] for g in self.run_for(rx, 4)], [2])
+        self.assertEqual(live.read_json(self.out / "_stage/manifest.json")["placeVersion"], 42)
+        prior = live.signature(self.base)
+        meta.write_text(json.dumps(doc, indent=2), encoding="utf8")
+        self.assertEqual(live.signature(self.base), prior)
+        self.assertEqual(self.run_for(rx, 4), [])
+        self.assertEqual(len(self.builds), 2)
+        stamp = meta.stat().st_mtime_ns
+        doc["placeVersion"] = 43
+        meta.write_text(json.dumps(doc, indent=2), encoding="utf8")
+        os.utime(meta, ns=(stamp, stamp))
+        self.assertEqual([g["generation"] for g in self.run_for(rx, 4)], [3])
+
+    def test_non_object_metadata_uses_same_fallback_as_identity(self):
+        agent = FakeAgent(self.base)
+        agent.stream(1)
+        agent.status("steady")
+        (self.base / "manifest.json").write_text("null", encoding="utf8")
+        rx = self.receiver()
+        self.assertEqual(self.tick(rx)["scripts"], 1)
+
+    def test_same_size_replacement(self):
+        agent = FakeAgent(self.base)
+        agent.stream(1)
+        agent.status("steady")
+        rx = self.receiver()
+        self.tick(rx)
+        src = next((self.base / "sources").glob("*.luau"))
+        src.write_bytes(src.read_bytes().replace(b"1", b"2"))
+        journal = self.base / "manifest.partial.jsonl"
+        journal.write_bytes(journal.read_bytes() * 2)
+        self.assertEqual(self.run_for(rx, 3)[0]["generation"], 2)
+        self.assertEqual((self.out / "_stage" / "sources" / src.name).read_bytes(), src.read_bytes())
+
+    def test_same_length_manifest_rewrite_and_missing_generation(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx, scripts=1)
+        journal = self.base / "manifest.partial.jsonl"
+        stamp = journal.stat().st_mtime_ns
+        journal.write_bytes(journal.read_bytes().replace(b'"rev": 1', b'"rev": 2'))
+        os.utime(journal, ns=(stamp, stamp + 2_000_000_000))
+        self.assertEqual(self.run_for(rx, 3)[0]["generation"], 2)
+        previous = self.out / self.status_file()["workspace"]
+        previous.rename(self.out / "unavailable")
+        journal.write_bytes(journal.read_bytes() * 2)
+        self.assertEqual(len(self.run_for(rx, 3)), 1)
+        self.assertEqual(len(self.builds), 3)
+
+    def test_duplicate_journal_with_new_evidence_is_not_discarded(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx, scripts=1)
+        journal = self.base / "manifest.partial.jsonl"
+        journal.write_bytes(journal.read_bytes() * 2)
+        self.add_evidence(agent, 3)
+        self.assertEqual(self.run_for(rx, 3)[0]["liveEvidence"], 1)
+
+    def test_late_source_recovers_without_another_journal_append(self):
+        agent = FakeAgent(self.base)
+        agent.stream(2)
+        agent.status("steady")
+        src = next((self.base / "sources").glob("*.luau"))
+        src.unlink()
+        rx = self.receiver()
+        self.assertEqual(self.tick(rx)["scripts"], 1)
+        self.assertEqual(self.run_for(rx, 3), [])
+        src.write_bytes(b"return 2")
+        self.assertEqual([g["scripts"] for g in self.run_for(rx, 4)], [2])
+        self.assertEqual(len(self.builds), 2)
 
     def test_no_build_before_steady(self):
         agent = FakeAgent(self.base)
@@ -241,13 +386,13 @@ class ReceiverStateTests(unittest.TestCase):
         agent.status("steady")
         original, fired = live.stage_input, []
 
-        def racing(live_dir, stage):
+        def racing(live_dir, stage, *args):
             if not fired:
                 fired.append(1)  # agent restarts after the step read its identity, before staging
                 agent.start("eeeeeeee-5555")
                 agent.stream(2)
                 agent.status("initial")
-            return original(live_dir, stage)
+            return original(live_dir, stage, *args)
 
         live.stage_input = racing
         self.addCleanup(lambda: setattr(live, "stage_input", original))
@@ -262,6 +407,147 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertEqual((built["generation"], built["scripts"], built["resets"], built["reason"]), (1, 5, 1, "reset"))
         self.assertEqual(len(self.run_for(rx, 5)), 0)
         self.assertEqual(len(self.builds), 1)
+
+    def check_restart_during_command(self, command):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        diff = self.out / "live-diff.md"
+        diff.write_bytes(b"previous diff")
+        published = [diff, self.out / "live-status.json", self.out / "live-evidence-carry.json"]
+        before = [path.read_bytes() for path in published]
+        original = live.run_exe
+
+        def racing(exe, args, log, capture=None):
+            result = original(exe, args, log, capture)
+            if args[0] == command:
+                live.run_exe = original
+                agent.start("eeeeeeee-5555")
+                agent.stream(5)  # larger journal, only the session reveals the reset
+                agent.status("initial")
+            return result
+
+        live.run_exe = racing
+        agent.stream(1)
+        self.assertEqual(self.run_for(rx, 3), [])
+        self.assertEqual([path.read_bytes() for path in published], before)
+        self.assertFalse((self.out / "gen-000002").exists())
+        agent.status("steady")
+        built = self.tick(rx)
+        self.assertEqual((built["generation"], built["scripts"], built["reason"]), (2, 5, "reset"))
+
+    def test_restart_during_conversion(self):
+        self.check_restart_during_command("--convert-native")
+
+    def test_restart_during_diff(self):
+        self.check_restart_during_command("--diff")
+
+    def test_append_during_conversion_is_published_next(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        original = live.run_exe
+
+        def racing(exe, args, log, capture=None):
+            live.run_exe = original
+            agent.stream(1)
+            return original(exe, args, log, capture)
+
+        live.run_exe = racing
+        self.assertEqual(self.first_build(agent, rx)["scripts"], 3)
+        self.assertEqual([r["scripts"] for r in self.run_for(rx, 5)], [4])
+
+    def test_follow_changes_during_conversion(self):
+        agent = FakeAgent(self.base)
+        agent.stream(3)
+        agent.status("steady")
+        other = FakeAgent(self.base.parent / "game-777", place=777, session="cccccccc-3333")
+        other.stream(2)
+        other.status("steady")
+        rx = self.receiver()
+        original = live.run_exe
+
+        def racing(exe, args, log, capture=None):
+            live.run_exe = original
+            other.follow(self.base, "AHL Live/game-777")
+            return original(exe, args, log, capture)
+
+        live.run_exe = racing
+        self.assertIsNone(self.tick(rx))
+        self.assertFalse((self.out / "live-status.json").exists())
+        built = self.tick(rx)
+        self.assertEqual((built["generation"], built["placeId"], built["scripts"], built["reason"]), (1, 777, 2, "reset"))
+
+    def fail_conversions(self, count):
+        original = live.run_exe
+        attempts = []
+
+        def failing(exe, args, log, capture=None):
+            if args[0] == "--convert-native":
+                attempts.append(self.now)
+                if len(attempts) <= count:
+                    return False
+            return original(exe, args, log, capture)
+
+        live.run_exe = failing
+        return attempts
+
+    def test_transient_conversion_failure_retries_without_new_journal(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        attempts = self.fail_conversions(1)
+        agent.stream(1)
+        self.run_for(rx, 1.5)
+        self.assertEqual(self.status_file()["generation"], 1)
+        builds = self.run_for(rx, 8)
+        self.assertEqual([(b["generation"], b["scripts"]) for b in builds], [(2, 4)])
+        self.assertGreaterEqual(attempts[1] - attempts[0], 1)
+
+    def test_permanent_failure_waits_for_new_input_after_second_attempt(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        attempts = self.fail_conversions(2)
+        agent.stream(2)
+        agent.status("steady")
+        self.assertEqual(self.run_for(rx, 20), [])
+        self.assertEqual(len(attempts), 2)
+        self.add_evidence(agent, 1)
+        self.assertEqual(self.run_for(rx, 10), [])
+        self.assertEqual(len(attempts), 2)
+        agent.stream(1)
+        self.assertEqual([b["scripts"] for b in self.run_for(rx, 5)], [3])
+
+    def test_once_reports_conversion_failure_immediately(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver(once=True)
+        attempts = self.fail_conversions(1)
+        agent.stream(2)
+        self.assertIs(self.tick(rx), False)
+        self.assertEqual(len(attempts), 1)
+
+    def test_failed_diff_does_not_reuse_previous_generation_diff(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        agent.stream(1)
+        self.assertEqual(self.run_for(rx, 3)[0]["generation"], 2)
+        diff = self.out / "live-diff.md"
+        self.assertEqual(diff.read_bytes().strip(), b"REAL DIFF")
+        original = live.run_exe
+
+        def fail_diff(exe, args, log, capture=None):
+            if args[0] == "--diff":
+                return False
+            return original(exe, args, log, capture)
+
+        live.run_exe = fail_diff
+        agent.stream(1)
+        self.assertEqual(self.run_for(rx, 3)[0]["generation"], 3)
+        self.assertIn("Diff unavailable for gen-000003", diff.read_text(encoding="utf-8"))
+        live.run_exe = original
+        agent.stream(1)
+        self.assertEqual(self.run_for(rx, 3)[0]["generation"], 4)
+        self.assertEqual(diff.read_bytes().strip(), b"REAL DIFF")
 
     def test_follow_switch_and_rejections(self):
         agent = FakeAgent(self.base, place=1)
@@ -346,6 +632,54 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertEqual(self.overlay_file()["argShapes"][0]["count"], 3)  # recomputed from the file, not accumulated
         self.assertEqual((rx.overlays, len(self.builds)), (2, 1))
 
+    def debounced_receiver(self):
+        return self.receiver(live.REBUILD_QUIET_S, live.REBUILD_MAX_WAIT_S)
+
+    def test_burst_of_arrivals_inside_quiet_window_rebuilds_once(self):
+        agent = FakeAgent(self.base)
+        agent.status("steady")
+        rx = self.debounced_receiver()
+        agent.stream(1)
+        self.assertEqual(self.tick(rx)["generation"], 1)
+        for _ in range(10):  # 10 arrivals, 0.5 s apart: every gap is inside the 1 s quiet window
+            agent.stream(1)
+            self.assertIsNone(self.tick(rx))
+        self.assertEqual(len(self.builds), 1)
+        built = self.run_for(rx, 5)
+        self.assertEqual([status["generation"] for status in built], [2])
+        self.assertEqual(len(self.builds), 2)
+
+    def test_continuous_arrivals_still_rebuild_by_max_wait_cap(self):
+        agent = FakeAgent(self.base)
+        agent.status("steady")
+        rx = self.debounced_receiver()
+        agent.stream(1)
+        self.tick(rx)  # generation 1
+        start, build_times = self.now, []
+        for _ in range(int(40 / 0.5)):  # 40 s of arrivals every 0.5 s: never quiet for 1 s
+            agent.stream(1)
+            if self.tick(rx):
+                build_times.append(self.now)
+        self.assertGreaterEqual(len(build_times), 2)
+        self.assertLessEqual(len(build_times), 3)  # capped, not one per arrival (80 arrivals)
+        gaps = [later - earlier for earlier, later in zip([start] + build_times, build_times)]
+        self.assertTrue(all(gap <= live.REBUILD_MAX_WAIT_S + 0.5 for gap in gaps), gaps)
+
+    def test_single_arrival_rebuilds_after_quiet_window(self):
+        agent = FakeAgent(self.base)
+        agent.status("steady")
+        rx = self.debounced_receiver()
+        agent.stream(1)
+        self.tick(rx)  # generation 1
+        agent.stream(1)
+        arrival = self.now + 0.5  # the tick that first sees the new line
+        seen = []
+        for _ in range(10):
+            if self.tick(rx):
+                seen.append(self.now)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0] - arrival, live.REBUILD_QUIET_S)
+
     def test_manifest_change_still_builds_and_does_not_double_count(self):
         agent = FakeAgent(self.base)
         rx = self.receiver()
@@ -389,6 +723,39 @@ class ReceiverStateTests(unittest.TestCase):
         self.run_for(rx, 7)
         merged = self.overlay_file()["argShapes"][0]
         self.assertEqual((merged["count"], merged["types"]), (7, ["number|string"]))  # 4 carried + 1 + 2, each once
+
+    def test_follow_without_place_never_inherits_previous_evidence(self):
+        agent = FakeAgent(self.base, place=5)
+        rx = self.receiver()
+        self.add_evidence(agent, 4)
+        self.first_build(agent, rx)
+        other = FakeAgent(self.base.parent / "game-next", place=None, session="cccccccc-3333")
+        other.stream(2)
+        other.status("steady")
+        other.follow(self.base, "AHL Live/game-next")
+        built = self.tick(rx)
+        self.assertNotIn("placeId", built)
+        self.assertEqual(built["liveEvidence"], 0)
+        other.place = 6
+        other.status("steady")
+        self.assertEqual([r["placeId"] for r in self.run_for(rx, 3)], [6])
+
+    def test_stale_status_cannot_supply_new_session_place(self):
+        agent = FakeAgent(self.base, place=5)
+        agent.status("steady")
+        agent.place = None
+        agent.start("cccccccc-3333")
+        self.assertEqual(live.agent_identity(self.base), (agent.session, None, "initial"))
+
+    def test_place_change_alone_invalidates_generation(self):
+        agent = FakeAgent(self.base, place=5)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        agent.place = 6
+        agent.status("steady")
+        (self.base / "manifest.json").write_text(json.dumps({"session": agent.session, "placeId": 6}), encoding="utf-8")
+        builds = self.run_for(rx, 3)
+        self.assertEqual([(b["placeId"], b["reason"]) for b in builds], [(6, "reset")])
 
     def test_place_change_drops_foreign_evidence(self):
         agent = FakeAgent(self.base, place=5)

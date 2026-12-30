@@ -51,6 +51,14 @@ class RefError(Exception):
     pass
 
 
+def source_lines(text: str) -> list[str]:
+    """Source is newline-normalized on load. Unicode separators are ordinary Luau string data."""
+    rows = text.split("\n")
+    if not rows[-1]:
+        rows.pop()
+    return rows
+
+
 def json_bytes(value):
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
 

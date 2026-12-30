@@ -1,5 +1,6 @@
 """Whole-game graph construction: PageRank hubs, runtime-clone dedup, flows, diffs, and spy fusion."""
 import collections
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,9 @@ from .analyzer import _clean_inline, build_shared_global_map, _extract_module_di
 from .packets import extract_packets
 from .pacing import summarize_remote as summarize_pacing
 from .anticheat import build_anti_cheat_map
+from .animhooks import build_animation_hooks
+from .keybinds import build_keybinds
+from .prompts import build_prompts
 from .argtypes import (PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, FORWARD_VIA, WRAPPER_VIA, PARAM_USAGE_VIA,
                        merge_payload_keys, merge_slot_types)
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
@@ -36,6 +40,12 @@ def load_watch(path):
 
 def watched(segments, watch):
     return any(len(parts := tuple(item.split("/"))) <= len(segments) and tuple(segments[-len(parts):]) == parts for item in watch)
+
+
+def script_hashes_digest(rows):
+    """Bind graph and hash rows independently of export order. Also used by standalone diff."""
+    pairs = sorted((row["id"], row["sha256"]) for row in rows)
+    return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def load_previous(path):
@@ -72,6 +82,10 @@ def load_previous(path):
                             raise ValueError("Invalid user identity")
                     except (ValueError, TypeError, KeyError) as error:
                         raise RefError("Invalid previous remote user identity") from error
+    if "scriptHashesDigest" in graph:
+        if (not all(isinstance(row.get("id"), str) for row in hashes["scripts"])
+                or script_hashes_digest(hashes["scripts"]) != graph["scriptHashesDigest"]):
+            raise RefError("Previous script hashes do not match graph.json")
     return hashes
 
 
@@ -166,6 +180,13 @@ def _is_runtime_clone_path(segments):
     return False
 
 
+_STARTER_PREFIX = {
+    "PlayerGui": ("StarterGui",),
+    "PlayerScripts": ("StarterPlayer", "StarterPlayerScripts"),
+    "Backpack": ("StarterPack",),
+}
+
+
 def _classify_runtime_clones(export):
     """Map runtime-cloned scripts (PlayerGui/Workspace/Backpack/PlayerScripts) to their canonical template node."""
     by_sig = collections.defaultdict(list)
@@ -178,21 +199,27 @@ def _classify_runtime_clones(export):
     for group in by_sig.values():
         if len(group) < 2:
             continue
-        templates = sorted(
-            [n for n in group if _is_template_script_path(n.segments)],
-            key=lambda n: (n.logical, n.id),
-        )
-        runtime_copies = sorted(
-            [n for n in group if _is_runtime_clone_path(n.segments)],
-            key=lambda n: (n.logical, n.id),
-        )
-        if templates and runtime_copies:
-            canonical = templates[0]
+        runtime_copies = [n for n in group if _is_runtime_clone_path(n.segments)]
+        if not runtime_copies:
+            continue
+        runtime_copies.sort(key=lambda n: (n.logical, n.id))
+        templates = [n for n in group if _is_template_script_path(n.segments)]
+        if templates:
+            templates.sort(key=lambda n: (n.logical, n.id))
+            # Only ambiguous Players copies need a starter-path lookup.
+            by_path = {}
+            if len(templates) > 1 and any(n.segments[0] == "Players" for n in runtime_copies):
+                for template in templates:
+                    by_path.setdefault(tuple(template.segments), template)
             for copy in runtime_copies:
+                canonical = templates[0]
+                if by_path and copy.segments[0] == "Players":
+                    path = _STARTER_PREFIX[copy.segments[2]] + tuple(copy.segments[3:])
+                    canonical = by_path.get(path, canonical)
                 if copy.id != canonical.id:
                     clone_to_canonical[copy.id] = canonical.id
                     clone_counts[canonical.id] += 1
-        elif len(runtime_copies) >= 2 and len(runtime_copies) == len(group):
+        elif len(runtime_copies) == len(group):
             canonical = runtime_copies[0]
             for copy in runtime_copies[1:]:
                 clone_to_canonical[copy.id] = canonical.id
@@ -374,6 +401,11 @@ def build_graph(export, watch, previous, spy_events=None):
     export.module_oop_remote_wrappers = {}
     export.service_rpc_map = extract_service_rpc_map(export)
     export.remote_by_unique_name = build_unique_remote_name_map(export)
+    clone_to_canonical, clone_counts = _classify_runtime_clones(export)
+    clone_set = set(clone_to_canonical)
+    # Share only the source file. Relative requires and context still resolve per instance.
+    for copy_id, template_id in clone_to_canonical.items():
+        export.nodes[copy_id].readable = export.nodes[template_id].readable
     for node in export.scripts:
         if node.cls == "ModuleScript" and not node.missing:
             exported = _extract_module_static_exports(export, node, parse_cache)
@@ -418,8 +450,6 @@ def build_graph(export, watch, previous, spy_events=None):
         if mech["dataTable"] is not None:
             mech_tables.append({"id": node.id, "logicalPath": node.logical, "readableFile": node.readable, "isLibrary": _is_library_node(node), **mech["dataTable"]})
     parse_cache.clear()
-    clone_to_canonical, clone_counts = _classify_runtime_clones(export)
-    clone_set = set(clone_to_canonical)
     edges = []
     unresolved = []
     for ident, analysis in scripts.items():
@@ -1031,6 +1061,8 @@ def build_graph(export, watch, previous, spy_events=None):
             nrec["inferred"] = True
         if node.id in clone_to_canonical:
             nrec["runtimeCloneOf"] = clone_to_canonical[node.id]
+        elif node.id in clone_counts:
+            nrec["runtimeClones"] = clone_counts[node.id]
         nodes.append(nrec)
     hubs = compute_pagerank(export, scripts, clone_to_canonical)
     # Forward exports across single-hop barrel re-exports (`return require(target)`).
@@ -1052,6 +1084,8 @@ def build_graph(export, watch, previous, spy_events=None):
     ui_map = build_ui_map(export, scripts, flows, sem_bundle["stateBus"], clone_to_canonical)
     action_map = build_actions(export, scripts, protocol, all_module_calls, clone_set, _is_library_node)
     mech_loops.sort(key=lambda x: (x["api"], export.nodes[x["script"]].logical, x["line"]))
+    # Filter before ranking so copies cannot crowd distinct schemas out of the 24-table budget.
+    mech_tables = [table for table in mech_tables if table["id"] not in clone_set]
     mech_tables.sort(key=lambda x: (x["isLibrary"], -x["entries"], x["logicalPath"], x["id"]))
     data_schemas = build_data_schemas(export, mech_tables)
     pitfalls_list = []
@@ -1093,6 +1127,10 @@ def build_graph(export, watch, previous, spy_events=None):
     net_arch = detect_network_architecture(export, edges, unresolved, stats)
     packet_table = extract_packets(export)
     anti_cheat = build_anti_cheat_map(export)
+    animation_hooks = build_animation_hooks(export)
+    keybinds = build_keybinds(export, scripts)
+    prompts = build_prompts(export, scripts)
+    interaction_surface["keybindCount"] = len(keybinds["rows"])
     domain_counts = {}
     for _item in scripts.values():
         _ctx = _item.get("executionContext") or "unknown"
@@ -1107,7 +1145,7 @@ def build_graph(export, watch, previous, spy_events=None):
              "networkArchitecture": net_arch,
              "packets": packet_table["packets"], "packetEdges": packet_table["packetEdges"],
              "packetNote": packet_table["note"],
-             "antiCheat": anti_cheat, "executionDomains": dict(sorted(domain_counts.items())),
+             "antiCheat": anti_cheat, "animationHooks": animation_hooks, "keybinds": keybinds, "prompts": prompts, "executionDomains": dict(sorted(domain_counts.items())),
              "uiMap": ui_map, "actionMap": action_map, "dataSchemas": data_schemas, "pitfalls": pitfalls_list[:80],
              "moduleCalls": all_module_calls, "flows": flows,
              "verifiedLiveFlows": verified_live_flows_summary,

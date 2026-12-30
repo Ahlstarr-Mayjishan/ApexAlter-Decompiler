@@ -39,7 +39,12 @@ def main():
     timings = []
     results = []
     first = None
-    for iteration in range(2):
+    manifest = json.loads((directory / "studio-import-manifest.json").read_text(encoding="utf-8-sig"))
+    # With a place ID the first run establishes the automatic comparison baseline.
+    # Compare two runs with identical baseline inputs, still checking originals on every run.
+    place = manifest.get("placeId")
+    warmup = int(type(place) is int and place > 0)
+    for iteration in range(2 + warmup):
         command = [sys.executable, "-B", str(source), str(directory)]
         if args.watch:
             command += ["--watch", str(args.watch.resolve())]
@@ -49,19 +54,27 @@ def main():
         results.append({"exitCode": result.returncode, "stdout": result.stdout, "stderr": result.stderr})
         assert result.returncode == 0, result.stderr
         generated = fingerprint(directory / "_ref")
-        if iteration == 0:
+        assert before == fingerprint(directory, skip_ref=True), "An original file changed"
+        if iteration < warmup:
+            continue
+        if iteration == warmup:
             first = generated
         else:
             assert first == generated, "Two identical invocations produced different bytes"
-        assert before == fingerprint(directory, skip_ref=True), "An original file changed"
     ref = directory / "_ref"
     graph = json.loads((ref / "graph.json").read_text(encoding="utf-8"))
-    manifest = json.loads((directory / "studio-import-manifest.json").read_text(encoding="utf-8-sig"))
     expected = [node for node in manifest["nodes"] if node.get("rojoFile") is not None]
     nodes = {node["id"]: node for node in graph["nodes"]}
     copied = [node for node in graph["nodes"] if node["readableFile"] is not None]
     assert len(copied) == len(expected)
-    assert len({node["readableFile"].casefold() for node in copied}) == len(copied)
+    clones = graph["dedup"]["canonicalMap"]
+    owners = [node for node in copied if node["id"] not in clones]
+    paths = {node["readableFile"] for node in owners}
+    assert len({path.casefold() for path in paths}) == len(owners)
+    assert paths == {p.relative_to(ref).as_posix() for p in (ref / "readable").rglob("*.luau")}
+    for copy_id, owner in clones.items():
+        assert owner not in clones and nodes[copy_id]["runtimeCloneOf"] == owner
+        assert nodes[copy_id]["readableFile"] == nodes[owner]["readableFile"]
     for node in expected:
         readable = nodes[node["id"]]["readableFile"]
         original = (directory / node["rojoFile"].replace("\\", "/")).read_bytes()
@@ -92,7 +105,7 @@ def main():
     report = {"toolSha256": source_sha, "export": str(directory), "originalFiles": len(before),
               "sourceFileCount": len(copied), "originalFilesUnchanged": True, "bodyBytesPreserved": True,
               "deterministic": True, "summaryBytes": document_sizes, "localLinksVerified": links,
-              "wallSeconds": timings, "stats": graph["stats"], "runs": results}
+              "warmupRuns": warmup, "wallSeconds": timings, "stats": graph["stats"], "runs": results}
     if args.expect_grapple:
         grapple = next(node for node in graph["nodes"] if node["pathSegments"] == ["ReplicatedStorage", "Movement", "Specials", "Grapple"] and node["className"] == "ModuleScript")
         analysis = graph["scripts"][grapple["id"]]

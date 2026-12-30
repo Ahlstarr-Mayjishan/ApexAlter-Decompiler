@@ -110,6 +110,29 @@ mod tests {
     }
 
     #[test]
+    fn report_and_disasm_carry_source_lines_and_types() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/roundtrip/typed.bin");
+        let report = inspect_bytecode_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((report.lineinfo_protos, report.typed_protos), (3, 2));
+        let add = &report.protos[0];
+        assert_eq!(add.lines, Some([3, 4]));
+        assert_eq!(add.param_types, ["number", "number"]);
+        assert_eq!(add.local_types, ["r2: number @0+2"]);
+        let text = format_report_text(&report);
+        assert!(text.contains("proto#0 'add' line=2 lines=3-4 params=2 sig=(number, number)"));
+
+        let chunk = parse_chunk(&std::fs::read(&path).unwrap()).unwrap();
+        let disasm = render_disasm_fallback(&chunk, BytecodeContainer::Raw, 1, "test");
+        assert!(disasm.contains("lines=3-4"), "{disasm}");
+        assert!(
+            disasm.contains("--     types: (number, number)"),
+            "{disasm}"
+        );
+        assert!(disasm.contains("--     0000: L3 "), "{disasm}");
+    }
+
+    #[test]
     fn symbolic_register_tracker_reconstructs_remote_and_require_calls() {
         // Construct a synthetic Luau proto encoding:
         //   local RS = game:GetService("ReplicatedStorage")
@@ -179,6 +202,7 @@ mod tests {
         let chunk = LuauChunk {
             version: 14,
             types_version: 3,
+            userdata_types: vec![],
             strings: vec![],
             protos: vec![LuauProto {
                 index: 0,
@@ -194,6 +218,8 @@ mod tests {
                 child_protos: vec![],
                 local_names: vec![],
                 upvalue_names: vec![],
+                lines: vec![],
+                types: None,
             }],
             main_proto: 0,
         };
@@ -262,6 +288,7 @@ mod tests {
         let chunk = LuauChunk {
             version: 14,
             types_version: 3,
+            userdata_types: vec![],
             strings: vec![
                 "ReplicatedStorage".to_owned(),
                 "OnClientInvoke".to_owned(),
@@ -282,6 +309,8 @@ mod tests {
                     child_protos: vec![1],
                     local_names: vec![],
                     upvalue_names: vec![],
+                    lines: vec![],
+                    types: None,
                 },
                 LuauProto {
                     index: 1,
@@ -297,6 +326,8 @@ mod tests {
                     child_protos: vec![],
                     local_names: vec![],
                     upvalue_names: vec![],
+                    lines: vec![],
+                    types: None,
                 },
             ],
             main_proto: 0,

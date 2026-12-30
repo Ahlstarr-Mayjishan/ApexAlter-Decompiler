@@ -9,6 +9,8 @@ Compares two converted Roblox Rojo workspaces semantically instead of raw file h
 - Script additions, removals, and modified PageRank hubs.
 """
 from __future__ import annotations
+from collections import Counter, defaultdict
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -28,19 +30,27 @@ def _load_graph(ws: Path) -> tuple[Path, dict]:
     return ref_dir, json.loads(gpath.read_text(encoding="utf-8"))
 
 
-def _extract_table_snapshot(ref_dir: Path, readable_rel: str, header_lines: int) -> dict[str, dict[str, str]]:
+def _extract_table_snapshot(ref_dir: Path, readable_rel: str, header_lines: int):
+    """Return parsed entries and whether the scan hit a limit, or None without evidence."""
     if not readable_rel:
-        return {}
-    path = (ref_dir / readable_rel).resolve()
-    if not path.is_file() or not path.is_relative_to(ref_dir):
-        return {}
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[header_lines:]
+        return None
+    try:
+        path = (ref_dir / readable_rel).resolve()
+        if not path.is_relative_to(ref_dir / "readable") or not path.is_file():
+            return None
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[header_lines:]
+    except (OSError, ValueError, RuntimeError):
+        return None
+    partial = False
     entries: dict[str, dict[str, str]] = {}
     i = 0
     n = len(lines)
-    while i < n and len(entries) < 400:
+    while i < n:
         m = _TOP_KEY_RE.match(lines[i])
         if m:
+            if len(entries) >= 400:
+                partial = True
+                break
             key = m.group(1) or m.group(2)
             rhs = m.group(3).rstrip(";,")
             if rhs.startswith("{") and not rhs.endswith("}"):
@@ -55,7 +65,9 @@ def _extract_table_snapshot(ref_dir: Path, readable_rel: str, header_lines: int)
                             nested_prefix = None
                         else:
                             nm = _NESTED_KEY_RE.match(lines[j])
-                            if nm and len(fields) < 24:
+                            if nm and len(fields) >= 24:
+                                partial = True
+                            elif nm:
                                 nk = nm.group(1) or nm.group(2)
                                 fields[f"{nested_prefix}.{nk}"] = nm.group(3).strip().rstrip(";,")
                         j += 1
@@ -65,16 +77,19 @@ def _extract_table_snapshot(ref_dir: Path, readable_rel: str, header_lines: int)
                         nested_prefix = tm.group(1) or tm.group(2)
                     else:
                         sm = _SUB_KEY_RE.match(lines[j])
-                        if sm and len(fields) < 24:
+                        if sm and len(fields) >= 24:
+                            partial = True
+                        elif sm:
                             sk = sm.group(1) or sm.group(2)
                             fields[sk] = sm.group(3).strip().rstrip(";,")
                     j += 1
+                partial |= j >= min(n, i + 64)
                 entries[key] = fields
                 i = j
             else:
                 entries[key] = {"__value": rhs[:80]}
         i += 1
-    return entries
+    return (entries, partial) if entries else None
 
 
 def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
@@ -83,14 +98,21 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
     new_ref, new_g = _load_graph(Path(new_ws))
 
     # 1. Remote protocol & command diff
-    old_proto = {p["logicalPath"]: p for p in old_g.get("protocol", [])}
-    new_proto = {p["logicalPath"]: p for p in new_g.get("protocol", [])}
+    def commands_by_path(graph):
+        # IDs can change between exports. Compare the observed command union per path.
+        result = defaultdict(set)
+        for row in graph.get("protocol") or []:
+            result[row["logicalPath"]].update(row.get("commands") or ())
+        return result
+
+    old_proto = commands_by_path(old_g)
+    new_proto = commands_by_path(new_g)
     remotes_added = sorted(set(new_proto) - set(old_proto))
     remotes_removed = sorted(set(old_proto) - set(new_proto))
     remote_cmd_changes = []
     for path in sorted(set(old_proto) & set(new_proto)):
-        oc = set(old_proto[path].get("commands") or [])
-        nc = set(new_proto[path].get("commands") or [])
+        oc = old_proto[path]
+        nc = new_proto[path]
         if oc != nc:
             remote_cmd_changes.append({
                 "remote": path,
@@ -123,28 +145,89 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
             })
 
     # 4. Data / Balance Table diff (top gameplay pure-data tables present in both)
-    old_tables = {
-        t["logicalPath"]: t
-        for t in ((old_g.get("mechanics") or {}).get("dataTables") or [])
-        if not t.get("isLibrary")
-    }
-    new_tables = {
-        t["logicalPath"]: t
-        for t in ((new_g.get("mechanics") or {}).get("dataTables") or [])
-        if not t.get("isLibrary")
-    }
+    def graph_rows(graph):
+        scripts = graph.get("scripts", {})
+        return [n for n in graph["nodes"] if n["id"] in scripts or n.get("readableFile")]
+
+    def hash_rows(ref, nodes, graph):
+        # A partial or mismatched sidecar would turn missing rows into false churn.
+        try:
+            data = json.loads((ref / "hashes.json").read_bytes())
+        except (OSError, ValueError, RecursionError):
+            return None
+        rows = data.get("scripts") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or len(rows) != len(nodes):
+            return None
+        remaining = {n["id"]: n for n in nodes}
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                return None
+            node = remaining.pop(row["id"], None)
+            if node is None or any(row.get(k) != node.get(k) for k in ("pathSegments", "classPath", "className")):
+                return None
+            sha = row.get("sha256")
+            if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha):
+                return None
+        if "scriptHashesDigest" in graph:
+            # Standalone query package mirrors graph.script_hashes_digest.
+            pairs = sorted((row["id"], row["sha256"]) for row in rows)
+            digest = hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("ascii")).hexdigest()
+            if digest != graph["scriptHashesDigest"]:
+                return None
+        return rows
+
+    old_nodes, new_nodes = graph_rows(old_g), graph_rows(new_g)
+    old_rows, new_rows = hash_rows(old_ref, old_nodes, old_g), hash_rows(new_ref, new_nodes, new_g)
+    hashed = old_rows is not None and new_rows is not None
+    if not hashed:
+        old_rows, new_rows = old_nodes, new_nodes
+
+    def tables(graph, rows):
+        # IDs join records only within a single export.
+        hashes = {r["id"]: r.get("sha256") for r in rows if "id" in r}
+        groups = defaultdict(list)
+        for t in (graph.get("mechanics") or {}).get("dataTables") or []:
+            if not t.get("isLibrary"):
+                groups[t["logicalPath"]].append((t.get("readableFile"), hashes.get(t.get("id"))))
+        return groups
+
+    old_tables, new_tables = tables(old_g, old_rows), tables(new_g, new_rows)
     old_hdr = int(old_g.get("headerLines", 10))
     new_hdr = int(new_g.get("headerLines", 10))
     table_diffs = []
-    for tpath in sorted(set(old_tables) & set(new_tables))[:30]:
-        osnap = _extract_table_snapshot(old_ref, old_tables[tpath].get("readableFile", ""), old_hdr)
-        nsnap = _extract_table_snapshot(new_ref, new_tables[tpath].get("readableFile", ""), new_hdr)
-        added_keys = sorted(set(nsnap) - set(osnap))
-        removed_keys = sorted(set(osnap) - set(nsnap))
+    common = sorted(old_tables.keys() & new_tables.keys())
+    ambiguous, unavailable, partial = [], [], []
+    identical = scanned = deferred = 0
+    for tpath in common:
+        if len(old_tables[tpath]) != 1 or len(new_tables[tpath]) != 1:
+            ambiguous.append(tpath)
+            continue
+        old_file, old_hash = old_tables[tpath][0]
+        new_file, new_hash = new_tables[tpath][0]
+        if old_hash and old_hash == new_hash:
+            identical += 1
+            continue
+        if scanned >= 30:
+            deferred += 1
+            continue
+        scanned += 1
+        old_result = _extract_table_snapshot(old_ref, old_file, old_hdr)
+        new_result = _extract_table_snapshot(new_ref, new_file, new_hdr)
+        if old_result is None or new_result is None:
+            unavailable.append(tpath)
+            continue
+        osnap, old_partial = old_result
+        nsnap, new_partial = new_result
+        if old_partial or new_partial:
+            partial.append(tpath)
+        added_keys = [] if old_partial else sorted(set(nsnap) - set(osnap))
+        removed_keys = [] if new_partial else sorted(set(osnap) - set(nsnap))
         field_changes = []
         for k in sorted(set(osnap) & set(nsnap)):
             of, nf = osnap[k], nsnap[k]
             for fk in sorted(set(of) | set(nf)):
+                if (old_partial and fk not in of) or (new_partial and fk not in nf):
+                    continue
                 if of.get(fk) != nf.get(fk):
                     field_changes.append({
                         "entry": k,
@@ -164,19 +247,28 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
                 "fieldChanges": field_changes,
             })
 
-    # 5. Script churn via hashes.json (fallback to logicalPath set diff)
-    old_h = {
-        "/".join(s["pathSegments"]): s.get("sha256")
-        for s in (json.loads((old_ref / "hashes.json").read_text(encoding="utf-8")).get("scripts") or [])
-    } if (old_ref / "hashes.json").is_file() else {}
-    new_h = {
-        "/".join(s["pathSegments"]): s.get("sha256")
-        for s in (json.loads((new_ref / "hashes.json").read_text(encoding="utf-8")).get("scripts") or [])
-    } if (new_ref / "hashes.json").is_file() else {}
+    # Script IDs are local to an export. Compare both sides using the same evidence.
+    def script_groups(rows):
+        groups = defaultdict(Counter)
+        for row in rows:
+            segments = row.get("pathSegments") or row["logicalPath"].split("/")
+            key = (tuple(segments), tuple(row.get("classPath") or [row.get("className", "")]))
+            groups[key][row["sha256"] if hashed else None] += 1
+        return groups
 
-    scripts_added = sorted(set(new_h) - set(old_h))
-    scripts_removed = sorted(set(old_h) - set(new_h))
-    scripts_modified = sorted(p for p in (set(old_h) & set(new_h)) if old_h[p] != new_h[p])
+    old_h = script_groups(old_rows)
+    new_h = script_groups(new_rows)
+    scripts_added, scripts_removed, scripts_modified = [], [], []
+    for key in sorted(old_h.keys() | new_h.keys()):
+        path = "/".join(key[0])
+        before, after = old_h[key], new_h[key]
+        # Match unchanged siblings first, then pair remaining copies as modifications.
+        lost = sum((before - after).values())
+        gained = sum((after - before).values())
+        paired = min(lost, gained)
+        scripts_modified.extend([path] * paired)
+        scripts_removed.extend([path] * (lost - paired))
+        scripts_added.extend([path] * (gained - paired))
 
     return {
         "oldWorkspace": str(Path(old_ws)),
@@ -185,6 +277,7 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
             "scriptsAdded": len(scripts_added),
             "scriptsRemoved": len(scripts_removed),
             "scriptsModified": len(scripts_modified),
+            "scriptHashesCompared": hashed,
             "remotesAdded": len(remotes_added),
             "remotesRemoved": len(remotes_removed),
             "remoteCommandDiffs": len(remote_cmd_changes),
@@ -212,8 +305,14 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
             "removed": classes_removed[:30],
             "methodChanges": class_method_changes[:30],
         },
+        "tableCoverage": {
+            "common": len(common), "identical": identical, "scanned": scanned, "deferred": deferred,
+            "ambiguousCount": len(ambiguous), "ambiguous": ambiguous[:30],
+            "unavailable": unavailable, "partial": partial,
+        },
         "dataTableDiffs": table_diffs[:25],
         "scripts": {
+            "comparison": "hashes" if hashed else "paths-only",
             "added": scripts_added[:40],
             "removed": scripts_removed[:40],
             "modified": scripts_modified[:50],
@@ -223,17 +322,24 @@ def semantic_diff_workspaces(old_ws: str | Path, new_ws: str | Path) -> dict:
 
 def format_diff_markdown(diff: dict) -> str:
     s = diff["summary"]
+    modified = ("modifications unknown (missing or inconsistent hashes.json)" if diff["scripts"].get("comparison") == "paths-only"
+                else f"~{s['scriptsModified']} modified")
     lines = [
         "# Semantic Game Update Diff",
         "",
         f"- **Old**: `{diff['oldWorkspace']}`",
         f"- **New**: `{diff['newWorkspace']}`",
-        f"- **Scripts**: +{s['scriptsAdded']} added / -{s['scriptsRemoved']} removed / ~{s['scriptsModified']} modified",
+        f"- **Scripts**: +{s['scriptsAdded']} added / -{s['scriptsRemoved']} removed / {modified}",
         f"- **Remotes**: +{s['remotesAdded']} / -{s['remotesRemoved']} ({s['remoteCommandDiffs']} command contract changes)",
         f"- **State Bus**: Attributes +{s['attributesAdded']}/-{s['attributesRemoved']} · Tags +{s['tagsAdded']}/-{s['tagsRemoved']}",
         f"- **OOP Classes**: +{s['classesAdded']} / -{s['classesRemoved']} · **Data Tables Changed**: {s['dataTablesChanged']}",
         "",
     ]
+    if c := diff.get("tableCoverage"):
+        lines.append(f"Table paths: {c['common']} shared, {c['identical']} identical by hash, "
+                     f"{c['ambiguousCount']} ambiguous, {c['deferred']} deferred. "
+                     f"Of {c['scanned']} attempted, {len(c['unavailable'])} unavailable and {len(c['partial'])} partial.")
+        lines.append("")
     if diff["dataTableDiffs"]:
         lines.append("## Balance / Data Table Changes")
         for td in diff["dataTableDiffs"]:
@@ -254,11 +360,12 @@ def format_diff_markdown(diff: dict) -> str:
         for rc in diff["remotes"]["commandChanges"][:15]:
             lines.append(f"- `~` `{rc['remote']}`: +{rc['addedCommands']} -{rc['removedCommands']}")
         lines.append("")
-    if diff["stateBus"]["attributesAdded"] or diff["stateBus"]["attributesRemoved"]:
+    bus = diff["stateBus"]
+    if any(bus.values()):
         lines.append("## State Bus Changes")
-        if diff["stateBus"]["attributesAdded"]:
-            lines.append("- Attributes added: " + ", ".join(f"`{a}`" for a in diff["stateBus"]["attributesAdded"][:15]))
-        if diff["stateBus"]["attributesRemoved"]:
-            lines.append("- Attributes removed: " + ", ".join(f"`{a}`" for a in diff["stateBus"]["attributesRemoved"][:15]))
+        for key, label in (("attributesAdded", "Attributes added"), ("attributesRemoved", "Attributes removed"),
+                           ("tagsAdded", "Tags added"), ("tagsRemoved", "Tags removed")):
+            if bus.get(key):
+                lines.append(f"- {label}: " + ", ".join(f"`{a}`" for a in bus[key][:15]))
         lines.append("")
     return "\n".join(lines) + "\n"

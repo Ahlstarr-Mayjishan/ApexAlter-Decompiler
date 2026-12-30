@@ -9,6 +9,8 @@ from collections import Counter, OrderedDict
 import re
 from urllib.parse import quote as _quote
 
+from .model import source_lines
+
 PAGE_LIMIT = 10_000
 # Display-only fields never describe gameplay; they are hidden from schemas and samples (and named once per table).
 _DISPLAY_FIELD_RE = re.compile(r"^(?:Icons?|Descriptions?|Animations?|Anims?|Images?|Sound\w*)$")
@@ -119,7 +121,7 @@ def extract_table_schema(text: str) -> dict | None:
     """Parse a Luau data table module into `{ entryCount, unionSchema, samples }`."""
     if not text:
         return None
-    lines = text.splitlines()
+    lines = source_lines(text)
     n = len(lines)
     union_fields: dict[str, set[str]] = {}
     nested_schemas: dict[str, dict[str, set[str]]] = {}
