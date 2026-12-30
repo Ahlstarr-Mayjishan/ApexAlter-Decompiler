@@ -9,10 +9,12 @@ import contextlib
 import importlib.util
 import io
 import json
+import hashlib
 import shutil
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -199,7 +201,7 @@ class BenchmarkCoverage(unittest.TestCase):
                     self.assertEqual(row["cases"], 1)
                     for field in ("output", "behaves", "roundTripExact", "exactButMisbehaves"):
                         self.assertEqual(row[field], 0)
-                self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "referenceFailed": 4,
+                self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "notRun": 0, "referenceFailed": 4,
                                                       "compileFailed": 1, "duplicate": 0, "scored": 0, "unscored": 1,
                                                       "allCandidatesFailed": 0})
                 self.assertIn("Scorer results: 0/1", (root / "report.md").read_text())
@@ -423,6 +425,17 @@ class Compare(unittest.TestCase):
         self.assertEqual([rt.bucket(s) for s in (1.0, 0.95, 0.7, 0.1)], ["exact", "close", "differs", "far"])
 
 
+class DifferenceKindIndexing(unittest.TestCase):
+    def test_example_is_read_from_the_list_the_matcher_diffed(self):
+        # flow and tokens normally have equal length, but the matcher's indices belong to flow.
+        def proto(flow):
+            return rt.Proto(0, 0, 0, False, [], [], [], 1, None, tokens=["k", "ret"], flow=flow)
+
+        kind, example = rt.difference_kind(proto(["k", "nop", "ret@1"]), proto(["k", "nop", "ret@2"]))
+        self.assertEqual(kind, "replace ret -> ret")
+        self.assertEqual(example, "ret@1 -> ret@2")
+
+
 class ExportFolder(unittest.TestCase):
     """score_export and write_best with compile_source stubbed by fixtures."""
 
@@ -457,6 +470,99 @@ class ExportFolder(unittest.TestCase):
         rt.compile_source = self._real
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_regress_pairs_only_identical_inputs_and_keeps_failures(self):
+        bc = self.export / "bytecode"
+        for name in ("lost", "changed", "failed", "private_case"):
+            (bc / f"{name}.bin").write_bytes((FIX / "sample.bin").read_bytes())
+            (self.alt / f"{name}.luau").write_bytes((FIX / "sample.luau").read_bytes())
+        def run():
+            return rt.score_folder(bc, Path("stub"), [("alt", self.alt)])
+        before = run()
+        (self.alt / "lost.luau").unlink()
+        (self.alt / "failed.luau").write_bytes(b"broken")
+        (bc / "changed.bin").write_bytes((FIX / "sample-inverted.bin").read_bytes())
+        (self.alt / "private_case.luau").write_bytes((FIX / "sample-inverted.luau").read_bytes())
+        after = run()
+        result = rt.regression_report(before, after)
+        self.assertEqual(result["counts"], {"changedInput": 1, "lost": 2, "regressed": 1, "unchanged": 1})
+        self.assertEqual(result["paired"], 2)
+        self.assertEqual(result["exactLost"], 3)
+        self.assertNotIn("private_case", json.dumps(result))
+        self.assertEqual(rt.regression_report(after, before)["counts"]["recovered"], 2)
+        files = [self.tmp / f"{i}.json" for i in range(2)]
+        for path, report in zip(files, (before, after)):
+            path.write_text(json.dumps(report), "utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(rt.main(["regress", *map(str, files)]), 1)
+        self.assertEqual(json.loads(buf.getvalue()), result)
+
+    def test_regress_accounts_for_functions_when_script_loses_all_output(self):
+        identity = {"id": "a" * 64, "input": "b" * 64}
+        before = {"cases": [dict(identity, status="scored", score=0.7, functionScores=[1, None, 0.0, 0.8])]}
+        for status in ("noCandidate", "noWinner", "unreadableBytecode"):
+            after = {"cases": [dict(identity, status=status)]}
+            lost = rt.regression_report(before, after)
+            self.assertEqual(lost["paired"], 0)
+            self.assertEqual(lost["counts"], {"lost": 1})
+            fn = lost["functions"]
+            self.assertEqual((fn["compared"], fn["missingBoth"]), (3, 0))
+            self.assertEqual((fn["regressed"], fn["newlyMissing"], fn["exactLost"]), (3, 3, 1))
+            self.assertEqual([ex["index"] for ex in fn["examples"]], [0, 2, 3])
+            self.assertTrue(all(ex["afterScore"] is None for ex in fn["examples"]))
+            self.assertEqual(rt.regression_report(after, before)["functions"]["recovered"], 3)
+            after["cases"][0]["input"] = "c" * 64
+            self.assertEqual(rt.regression_report(before, after)["functions"]["regressed"], 0)
+
+    def test_regress_cli_checks_coverage_and_hidden_regressions(self):
+        def case(i, score):
+            return {"id": f"{i:064x}", "input": "a" * 64, "status": "scored", "score": score, "functionScores": [score]}
+        before = [case(1, 1), case(2, 0)]
+        after = [case(2, 1), case(1, 0.9)]
+        old, new = self.tmp / "old.json", self.tmp / "new.json"
+        old.write_text(json.dumps({"cases": before}), "utf-8")
+        for rows, expected in ((after, 1), (before[::-1], 0), (before[:1], 2),
+                               ([*before, case(3, 1)], 0), ([*before, case(1, 1)], 2),
+                               ([case(1, float("nan"))], 2)):
+            new.write_text(json.dumps({"cases": rows}), "utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(rt.main(["regress", str(old), str(new)]), expected)
+            if expected == 1:
+                diff = json.loads(stdout.getvalue())
+                self.assertGreater(diff["pairedMeanDelta"], 0)
+                self.assertEqual(diff["exactLost"], 1)
+
+    def test_regress_cli_rejects_ambiguous_or_excessively_nested_reports(self):
+        row = {"id": "1" * 64, "input": "2" * 64, "status": "scored", "score": 1, "functionScores": [1]}
+        valid = json.dumps({"cases": [row]})
+        old, new = self.tmp / "old.json", self.tmp / "new.json"
+        old.write_text(valid, "utf-8")
+        for bad in (valid.replace('"functionScores":', '"functionScores": [0], "functionScores":'),
+                    '{"cases": [],' + valid[1:], "[" * 5000 + "]" * 5000):
+            new.write_text(bad, "utf-8")
+            with self.subTest(size=len(bad)), contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(rt.main(["regress", str(old), str(new)]), 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertNotIn(row["input"], stderr.getvalue())
+
+    def test_regress_missing_prototypes_and_example_budget(self):
+        def report(scores):
+            return {"cases": [{"id": "1" * 64, "input": "2" * 64, "status": "scored",
+                               "score": 0.5, "functionScores": scores}]}
+        before = report([None, None, 0.0] + [1.0] * 42)
+        after = report([None, 0.0, None] + [0.5] * 42)
+        fn = rt.regression_report(before, after)["functions"]
+        self.assertEqual((fn["newlyMissing"], fn["recovered"], fn["missingBoth"]), (1, 1, 1))
+        self.assertEqual((fn["regressed"], fn["exactLost"], len(fn["examples"])), (43, 42, 40))
+        for scores in ([0], [], None, [True] * 45, [float("nan")] * 45):
+            with self.assertRaises(ValueError):
+                rt.regression_report(before, report(scores))
+
+    def test_regress_rejects_legacy_or_empty_reports(self):
+        for bad in ({}, {"cases": []}, {"cases": [{"id": "invalid"}]}):
+            with self.assertRaises(ValueError):
+                rt.regression_report(bad, bad)
+
     def test_alt_wins_and_best_folder_points_to_it(self):
         before = sorted((p.relative_to(self.export), p.read_bytes()) for p in self.export.rglob("*") if p.is_file())
         report, _ = rt.score_export(self.export, Path("stub"), [("tovek", self.alt)])
@@ -474,6 +580,143 @@ class ExportFolder(unittest.TestCase):
         self.assertTrue((out / "bytecode" / "abc.bin").is_file())
         after = sorted((p.relative_to(self.export), p.read_bytes()) for p in self.export.rglob("*") if p.is_file())
         self.assertEqual(before, after, "the input export must not change")
+
+    def test_best_preserves_same_path_and_unscored_records(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        records = [{**rec, "index": 1}, {**rec, "index": 2, "bytecodeFile": None},
+                   {**rec, "index": 3, "robloxPath": None, "pathSegments": ["Folder", "A"]},
+                   {**rec, "index": 4, "robloxPath": None, "pathSegments": ["Folder", "B"], "bytecodeFile": None}]
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), "utf-8")
+        alts = [("tovek", self.alt)]
+        report, merged = rt.score_export(self.export, Path("stub"), alts)
+        self.assertEqual(report["totals"]["scored"], 2)
+        out = self.tmp / "best"
+        self.assertEqual(rt.write_best(self.export, report, alts, out, merged), 2)
+        rows = rt._read_manifest(out)
+        self.assertEqual([r["decompiler"] for r in rows], ["tovek", "potassium"] * 2)
+        self.assertEqual(rows[1::2], records[1::2])
+
+    def test_shared_bytecode_stem_keeps_separate_merged_bodies(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        path.write_text("".join(json.dumps({**rec, "index": n}) + "\n" for n in (1, 2)), "utf-8")
+        report, _ = rt.score_export(self.export, Path("stub"), [])
+        for entry in report["scripts"]:
+            entry["merged"] = {"base": "primary", "swapped": {"alt": 1}}
+        out = self.tmp / "best"
+        merged = {0: b"return 1", 1: b"return 2"}
+        for entry in report["scripts"]:
+            entry["scoredContent"]["merged"] = hashlib.sha256(merged[entry["manifestIndex"]]).hexdigest()
+        self.assertEqual(rt.write_best(self.export, report, [], out, merged), 2)
+        rows = rt._read_manifest(out)
+        self.assertEqual([(out / r["sourceFile"]).read_bytes() for r in rows], list(merged.values()))
+        path.write_text(json.dumps(rec) + "\n", "utf-8")
+        with self.assertRaisesRegex(ValueError, "Manifest changed"):
+            rt.write_best(self.export, report, [], self.tmp / "stale", merged)
+        self.assertFalse((self.tmp / "stale").exists())
+
+    def test_write_best_rejects_content_drift_before_creating_output(self):
+        alts = [("tovek", self.alt)]
+        report, merged = rt.score_export(self.export, Path("stub"), alts)
+        for i, path in enumerate((self.export / "bytecode/abc.bin", self.export / "sources/abc.luau",
+                                  self.alt / "abc.luau")):
+            original = path.read_bytes()
+            path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            out = self.tmp / f"changed-{i}"
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, "content changed"):
+                rt.write_best(self.export, report, alts, out, merged)
+            path.write_bytes(original)
+        self.assertFalse(any(self.tmp.glob("changed-*")))
+        with self.assertRaisesRegex(ValueError, "content changed"):
+            rt.write_best(self.export, report, alts, self.tmp / "injected", {0: b"return 3"})
+        self.assertEqual(rt.write_best(self.export, report, alts, self.tmp / "clean", merged), 1)
+
+    def test_write_best_rejects_changes_during_copy(self):
+        from unittest.mock import patch
+        alts = [("tovek", self.alt)]
+        report, merged = rt.score_export(self.export, Path("stub"), alts)
+        copy = shutil.copy2
+        for i, target in enumerate((self.export / "bytecode/abc.bin", self.export / "sources/abc.luau",
+                                    self.alt / "abc.luau")):
+            original = target.read_bytes()
+            out = self.tmp / f"race-{i}"
+            if i == 1:
+                out.mkdir()
+            def change_after_preflight(src, dst):
+                if Path(src).name == "manifest.json":
+                    target.write_bytes(b"changed")
+                return copy(src, dst)
+            with self.subTest(i=i), patch.object(rt.shutil, "copy2", change_after_preflight):
+                with self.assertRaisesRegex(ValueError, "content changed"):
+                    rt.write_best(self.export, report, alts, out, merged)
+                self.assertFalse(out.exists() and any(out.iterdir()))
+            target.write_bytes(original)
+        self.assertFalse(list(self.tmp.glob(".roundtrip-stage-*")))
+        self.assertEqual(rt.write_best(self.export, report, alts, out, merged), 1)
+
+    def test_write_best_rejects_identity_drift_and_duplicate_positions(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = {**rt._read_manifest(self.export)[0], "liveId": 7, "rev": 2, "index": 1, "pathSegments": ["A"]}
+        path.write_text(json.dumps(rec), "utf-8")
+        report, _ = rt.score_export(self.export, Path("stub"), [])
+        out = self.tmp / "stale"
+        for field, value in (("rev", 3), ("liveId", 8), ("index", 2), ("pathSegments", ["B"])):
+            path.write_text(json.dumps({**rec, field: value}), "utf-8")
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                rt.write_best(self.export, report, [], out)
+        path.write_text(json.dumps(rec), "utf-8")
+        for pos in (0, False, None, "0"):
+            extra = {**report["scripts"][0], "manifestIndex": pos}
+            with self.subTest(pos=pos), self.assertRaises(ValueError):
+                rt.write_best(self.export, {"scripts": [*report["scripts"], extra]}, [], out)
+        self.assertFalse(out.exists())
+
+    def test_bad_identity_fields_do_not_replace_valid_siblings(self):
+        path = self.export / "manifest.partial.jsonl"
+        rows = [{"liveId": 1, "rev": 3}, {"liveId": True}, {"liveId": 1, "rev": "4"},
+                {"liveId": []}, {"index": {}}, {"pathSegments": [{"name": "A"}]},
+                {"robloxPath": []}, {"index": 1}, {"index": True}]
+        path.write_text("\n".join(map(json.dumps, rows)), "utf-8")
+        self.assertEqual(rt._read_manifest(self.export), rows)
+
+    def test_indexed_merge_reserves_existing_unscored_source(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec, other = rt._read_manifest(self.export)
+        other["sourceFile"] = "sources/roundtrip-merged/0-abc.luau"
+        reserved = self.export / other["sourceFile"]
+        reserved.parent.mkdir()
+        reserved.write_bytes(b"return 42")
+        path.write_text("\n".join(map(json.dumps, [rec, other])), "utf-8")
+        report, _ = rt.score_export(self.export, Path("stub"), [])
+        report["scripts"][0]["merged"] = {"base": "primary", "swapped": {"alt": 1}}
+        out = self.tmp / "best"
+        report["scripts"][0]["scoredContent"]["merged"] = hashlib.sha256(b"return 2").hexdigest()
+        self.assertEqual(rt.write_best(self.export, report, [], out, {0: b"return 2"}), 1)
+        first, second = rt._read_manifest(out)
+        self.assertEqual((out / first["sourceFile"]).read_bytes(), b"return 2")
+        self.assertEqual((out / second["sourceFile"]).read_bytes(), b"return 42")
+
+    def test_manifest_live_revisions_and_legacy_resume(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        latest = {**rec, "liveId": 1, "rev": 2}
+        other = {**rec, "liveId": 2, "rev": 1}
+        records = [latest, other, {**latest, "rev": 1, "robloxPath": "Old"}, rec, {**rec, "status": "failed"}]
+        path.write_text("null\n[]\n" + "".join(json.dumps(r) + "\n" for r in records), "utf-8")
+        self.assertEqual(rt._read_manifest(self.export), [latest, other, records[-1]])
+
+    def test_failed_alternative_never_promoted(self):
+        path = self.export / "manifest.partial.jsonl"
+        rec = json.loads(path.read_text("utf-8").splitlines()[0])
+        rec.update(sourceFile=None, status="failed")
+        path.write_text(json.dumps(rec) + "\n", "utf-8")
+        (self.alt / "abc.luau").write_bytes(b"invalid")
+        alts = [("tovek", self.alt)]
+        report, _ = rt.score_export(self.export, Path("stub"), alts)
+        out = self.tmp / "best"
+        self.assertEqual(rt.write_best(self.export, report, alts, out), 0)
+        self.assertEqual(rt._read_manifest(out), [rec])
 
     def test_compile_error_scores_zero(self):
         (self.export / "sources" / "abc.luau").write_text("local x = ", "utf-8")
@@ -612,6 +855,44 @@ class Ensemble(unittest.TestCase):
         body = "(p) u1 = u1 + p.u1 + t:u1(u1) return u1 end"
         self.assertEqual(rt._rename(body, {"u1": "v1"}), "(p) v1 = v1 + p.u1 + t:u1(v1) return v1 end")
 
+    def test_selected_confidence_tracks_actual_output(self):
+        from collections import Counter
+
+        inputs = [("a", self.inverted), ("b", self.swapped)]
+        result = rt.pick(load("sample.bin"), Path("stub"), inputs)
+        loop = next(row for row in result["functions"] if row["name"] == "loop")
+        self.assertEqual((result["best"], loop["winner"], loop["confidence"]), ("a", "b", "high"))
+        self.assertEqual(loop["selectedConfidence"], "medium")
+        self.assertLess(loop["selectedScore"], loop["score"])
+        totals = Counter()
+        rt._tally(totals, result)
+        self.assertEqual(totals["selectedConfidence:high"], 3)
+        self.assertEqual(totals["selectedConfidence:medium"], 1)
+        merged = rt.pick(load("sample.bin"), Path("stub"), inputs, merge=True)
+        self.assertTrue(all(f["selectedConfidence"] == "high" for f in merged["functions"]))
+        self.assertTrue(all(f["selectedScore"] == 1 for f in merged["functions"]))
+
+    def test_selected_confidence_abstains_on_missing_evidence(self):
+        failed = rt.pick(load("sample.bin"), Path("stub"), [("failed", b"unavailable")])
+        for row in failed["functions"]:
+            self.assertEqual(row["selectedConfidence"], "none")
+            self.assertEqual(row["selectedReason"], "compile-error")
+            self.assertIsNone(row["selectedScore"])
+        for error, expected in (("compile-timeout", "compile-timeout"), ("compile-launch-error", "compile-launch-error"),
+                                ("recompiled bytecode unreadable: detail", "unreadable-bytecode")):
+            row = {"index": 0}
+            rt._annotate_selected([row], {"functions": [], "error": error})
+            self.assertEqual(row["selectedReason"], expected)
+            self.assertIsNone(row["selectedScore"])
+        rows = [{"index": i} for i in range(4)]
+        selected = [{"index": 2, "score": 0.9999, "evidence": "insufficient"},
+                    {"index": 0, "score": 1.0, "reason": "undeclared-local"},
+                    {"index": 1, "score": 0, "reason": "missing-in-candidate"}]
+        rt._annotate_selected(rows, {"functions": selected})
+        self.assertEqual([r["selectedReason"] for r in rows],
+                         ["undeclared-local", "missing-in-candidate", "insufficient-evidence", "missing-in-candidate"])
+        self.assertTrue(all(r["selectedConfidence"] == "none" for r in rows))
+
     def test_function_table_names_winner_and_confidence(self):
         res = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.swapped)])
         rows = {f["name"]: f for f in res["functions"]}
@@ -622,6 +903,75 @@ class Ensemble(unittest.TestCase):
         self.assertGreater(rows["loop"]["margin"], 0)
         self.assertEqual(res["functionWinners"], {"a": 1, "b": 1})
         self.assertNotIn("merged", res)
+
+    def test_duplicate_sources_reuse_only_completed_checks(self):
+        from unittest.mock import patch
+
+        candidates = [("first", self.inverted), ("second", self.inverted), ("third", self.swapped)]
+        with patch.object(rt, "compile_source", wraps=rt.compile_source) as compile_mock:
+            picked = rt.pick(load("sample.bin"), Path("stub"), candidates)
+            self.assertEqual(compile_mock.call_count, 2 * len(rt.OPT_LEVELS))
+        first, second, third = picked["candidates"]
+        self.assertEqual([first["candidate"], second["candidate"], third["candidate"]], ["first", "second", "third"])
+        self.assertEqual(first["functions"], second["functions"])
+        first["functions"][0]["score"] = -1
+        self.assertNotEqual(second["functions"][0]["score"], -1)
+
+    def test_partial_check_keeps_score_and_exposes_only_failure_category(self):
+        from collections import Counter
+        from unittest.mock import patch
+
+        binary = self.by_source[self.inverted]
+        for failure, category in (((None, "compile-timeout"), "compile-timeout"),
+                                  ((None, "compile-error: private diagnostic"), "compile-error"),
+                                  ((b"bad", None), "unreadable-bytecode")):
+            with patch.object(rt, "compile_source", side_effect=[(binary, None), failure]):
+                picked = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted)])
+            row = picked["candidates"][0]
+            self.assertNotIn("error", row)
+            self.assertGreater(row["score"], 0)
+            expected = {"reason": category, "failedOptLevel": rt.OPT_LEVELS[1]}
+            self.assertEqual(row["partialCheck"], expected)
+            entry, _ = rt._script_entry(picked)
+            self.assertEqual(entry["selectedPartialCheck"], expected)
+            self.assertEqual(entry["candidates"][0]["partialCheck"], expected)
+            self.assertNotIn("private diagnostic", json.dumps(entry))
+            totals = Counter()
+            rt._tally(totals, picked)
+            self.assertEqual(totals["selectedPartial:" + category], 1)
+
+    def test_partial_check_follows_the_accepted_splice(self):
+        from unittest.mock import patch
+
+        check = rt.check_source
+        warning = {"reason": "compile-timeout", "failedOptLevel": rt.OPT_LEVELS[1]}
+        inputs = [("a", self.inverted), ("b", self.swapped)]
+        for partial in (self.inverted, (FIX / "sample.luau").read_bytes()):
+            def marked(orig, compiler, source, **kwargs):
+                result = check(orig, compiler, source, **kwargs)
+                if source == partial:
+                    result["partialCheck"] = warning
+                return result
+
+            with patch.object(rt, "check_source", side_effect=marked):
+                picked = rt.pick(load("sample.bin"), Path("stub"), inputs, merge=True)
+            entry, body = rt._script_entry(picked)
+            self.assertEqual(body, (FIX / "sample.luau").read_bytes())
+            self.assertEqual(entry.get("selectedPartialCheck"), warning if partial == body else None)
+            self.assertEqual(entry["merged"].get("partialCheck"), entry.get("selectedPartialCheck"))
+
+    def test_failed_or_interrupted_check_does_not_poison_duplicate(self):
+        from unittest.mock import patch
+
+        binary = self.by_source[self.inverted]
+        exact = self.by_source[(FIX / "sample.luau").read_bytes()]
+        for prefix in ([], [(binary, None)]):
+            attempts = prefix + [(None, "compile-timeout"), (exact, None)]
+            with patch.object(rt, "compile_source", side_effect=attempts) as compile_mock:
+                picked = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.inverted)])
+                self.assertEqual(compile_mock.call_count, len(attempts))
+                self.assertEqual(picked["best"], "b")
+                self.assertEqual(picked["bestScore"], 1.0)
 
     def test_identical_candidates_keep_trust_order_without_wins(self):
         for first, second in (("a", "b"), ("b", "a")):
@@ -671,6 +1021,28 @@ class Ensemble(unittest.TestCase):
         self.assertIsNone(res["merged"]["source"])
         self.assertEqual(res["merged"]["score"], res["bestScore"])
 
+    def test_regress_detects_function_loss_under_unchanged_script_score(self):
+        bc = self.tmp / "bc"
+        bc.mkdir()
+        (bc / "private.bin").write_bytes((FIX / "sample.bin").read_bytes())
+        reports = []
+        for i, body in enumerate((self.swapped, self.inverted)):
+            (self.tmp / "private.luau").write_bytes(body)
+            reports.append(rt.score_folder(bc, Path("stub"), [("single", self.tmp)]))
+        self.assertEqual(reports[0]["cases"][0]["score"], reports[1]["cases"][0]["score"])
+        diff = rt.regression_report(*reports)
+        self.assertEqual(diff["counts"], {"unchanged": 1})
+        self.assertEqual(diff["functions"]["regressed"], 1)
+        self.assertEqual(diff["functions"]["improved"], 1)
+        self.assertEqual(diff["functions"]["exactLost"], 1)
+        self.assertEqual(diff["functions"]["examples"][0]["index"], 1)
+        self.assertNotIn("private", json.dumps(diff))
+        files = [self.tmp / f"{i}.json" for i in range(2)]
+        for path, report in zip(files, reports):
+            path.write_text(json.dumps(report), "utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rt.main(["regress", *map(str, files)]), 1)
+
     def test_folder_mode_counts_wins_and_writes_merged_sources(self):
         bc = self.tmp / "bc"
         bc.mkdir()
@@ -689,6 +1061,10 @@ class Ensemble(unittest.TestCase):
             rt.find_compiler = real_find
         self.assertEqual(code, 0)
         totals = json.loads((bc / "roundtrip-folder.json").read_text("utf-8"))["totals"]
+        report = json.loads((bc / "roundtrip-folder.json").read_text("utf-8"))
+        self.assertEqual(report["cases"][0]["score"], 1.0)
+        self.assertEqual(report["cases"][0]["functionScores"], [1.0] * 4)
+        self.assertLess(report["scripts"][0]["bestScore"], 1.0)
         self.assertEqual(totals["fn:total"], 4)
         self.assertEqual(totals["fn:onlyExact:a"], 1)
         self.assertEqual(totals["fn:onlyExact:b"], 1)
@@ -727,8 +1103,222 @@ class UndeclaredLocals(unittest.TestCase):
         self.assertEqual(rt.undeclared_locals(orig, orig), [])
 
 
+class Rewrites(unittest.TestCase):
+    def test_assignment_splits_targets_and_values_at_the_top_level(self):
+        self.assertEqual(rt._assignment("\tself.x += p;"), (False, ["self.x"], ["self.x + (p)"]))
+        self.assertEqual(rt._assignment("local a, b = f(x, y), {1, 2}"), (True, ["a", "b"], ["f(x, y)", "{1, 2}"]))
+        for line in ("if a then b = 1 end", "local function f() end", "x = function()", "return a", "f(x)", "a == b"):
+            self.assertIsNone(rt._assignment(line), line)
+
+    def test_folded_chains_are_left_deep_from_a_literal(self):
+        chains = list(rt._folded_chains("print(((10 - 3) * 2 / 7) ^ 3 % 5)"))
+        self.assertIn(("10", [("-", "3"), ("*", "2"), ("/", "7"), ("^", "3"), ("%", "5")]), [(c[2], c[3]) for c in chains])
+        self.assertEqual([c[3] for c in rt._folded_chains("x = 10 - 3 * 2")], [])  # 3 * 2 binds first
+        self.assertEqual(list(rt._folded_chains("x = 2 ^ 3 ^ 2")), [])  # right associative
+        unfold = [t for k, t in rt._rewrites(["local s = 0 + 1 + 2"], 0) if k.startswith("unfold")]
+        self.assertIn("local s = 0\ns += 1\ns += 2", unfold)
+
+    def test_rewrites_move_a_hoisted_local_to_its_value(self):
+        lines = ["local v", "print(1)", "if a then", "\tv = 1", "elseif b then", "\tv = g(2)", "else", "\tv = 3", "end", "print(v)"]
+        found = [t for k, t in rt._rewrites(lines, 2) if k == "ifvalue"]
+        self.assertEqual(found, ["print(1)\nlocal v = if a then 1 elseif b then g(2) else 3\nprint(v)"])
+        # no else: v can stay nil, which an if-expression cannot say
+        self.assertEqual([k for k, _ in rt._rewrites(["local v", "if a then", "\tv = 1", "end"], 1)], [])
+        declared = [t for k, t in rt._rewrites(["local x", "foo()", "x = bar(1)"], 2) if k == "declare"]
+        self.assertEqual(declared, ["foo()\nlocal x = bar(1)"])
+        # the declaration must open the same block
+        self.assertEqual([k for k, _ in rt._rewrites(["do", "\tlocal x", "end", "x = 1"], 3) if k == "declare"], [])
+
+    def test_rewrites_join_runs_and_inline_aliases(self):
+        lines = ["Y = nil", "F = nil", "f = nil", "print(Y)"]
+        kinds = dict(rt._rewrites(lines, 0))
+        self.assertEqual(kinds["join2"].split("\n")[0], "Y, F = nil, nil")
+        self.assertEqual(kinds["join3"].split("\n")[0], "Y, F, f = nil, nil, nil")
+        alias = dict(rt._rewrites(["local mk = vector.create", "local v = mk(1, 2, 3)", "t.mk = mk"], 0))
+        self.assertEqual(alias["alias"], "local v = vector.create(1, 2, 3)\nt.mk = vector.create")
+        self.assertNotIn("join2", dict(rt._rewrites(["a, b = f()", "c = 1"], 0)))  # would cut f's results
+
+
+class BranchAndAlignEdges(unittest.TestCase):
+    """Hand-built bytecode for _tokens edge cases, and the _align / merge_functions bounds."""
+
+    @staticmethod
+    def word(name, a=0, b=0, c=0):
+        return rt.OP[name] | a << 8 | b << 16 | c << 24
+
+    @classmethod
+    def flow_of(cls, code, params=0):
+        p = rt.Proto(0, params, 0, False, code, [], [], 1, None)
+        p.tokens, p.flow = rt._tokens(p, 1, [p])
+        return p
+
+    def test_jumpx_negative_e(self):
+        # JUMPX E is 24 bits signed (bit 31 of the word); -2 from pc 1 lands on pc 0.
+        # Patched by hand: luau-compile only emits JUMPX for jumps beyond D's range.
+        jumpx = rt.OP["JUMPX"] | (0xFFFFFE << 8)
+        p = self.flow_of([self.word("LOADNIL"), jumpx, self.word("RETURN", 0, 1)])
+        self.assertTrue(any(t.endswith(".back1") for t in p.flow), p.flow)
+        self.assertNotIn("invalid backward branch target", p.unproven)
+
+    def test_forgprep_loop_minus_one(self):
+        # FORGPREP jumping to itself: no FORGLOOP to read the variable count from.
+        # Register 3 would be the first loop variable; it must stay unknown.
+        code = [self.word("FORGPREP", 0, 0xFF, 0xFF), self.word("RETURN", 3, 2)]
+        p = self.flow_of(code)  # must not raise
+        self.assertEqual(p.flow[-1], "ret@?")
+
+    def test_namecall_self_unknown(self):
+        # NAMECALL A, B: B has no known origin, so A+1 (self) must not keep the older LOADNIL value.
+        code = [self.word("LOADNIL", 1), self.word("NAMECALL", 0, 5), 0, self.word("RETURN", 1, 2)]
+        p = self.flow_of(code)
+        self.assertEqual(p.flow[-1], "ret@?")
+
+    def test_align_budget(self):
+        def chunk(n, name):
+            protos = [rt.Proto(i, 0, 0, False, [], [], [], 1, "dup") for i in range(n - 1)]
+            protos.append(rt.Proto(n - 1, 1, 0, False, [], [], [], 1, name))
+            return rt.Chunk(0, 0, protos, 0)
+
+        orig, cand = chunk(600, "only"), chunk(601, "only")  # repeated key + one unique key
+        start = time.perf_counter()
+        pairs = rt._align(list(range(600)), list(range(601)), orig, cand)
+        self.assertLess(time.perf_counter() - start, 5)
+        self.assertIn((599, 600), pairs)
+
+    def test_merge_early_return(self):
+        orig = load("sample.bin")
+        fns = [{"index": i, "score": 0.9} for i in rt._preorder(orig)]
+        results = [{"candidate": "a", "score": 0.9, "functions": fns, "counts": {"exact": 0}},
+                   {"candidate": "b", "score": 0.9, "functions": fns, "counts": {"exact": 0}}]  # fmt: skip
+        merged = rt.merge_functions(orig, Path("stub"), [("a", b""), ("b", b"")], results, 0, [])
+        self.assertEqual(merged["tried"], 0)
+        self.assertIsNone(merged["functions"])
+        self.assertIn("counts", merged)
+
+    def test_diagnose_failure_still_writes_reports_and_exits_1(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import roundtrip_bench as bench
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.luau").touch()
+            args = ["--bench-dir", tmp, "--bin", tmp, "--corpus", tmp, "--luau", "fake", "--luau-compile", "fake",
+                    "--diagnose", "--json", str(root / "report.json"), "--md", str(root / "report.md")]
+            with patch.object(bench, "_load_bench") as loader, patch.object(bench.subprocess, "run") as compile_case:
+                harness = loader.return_value
+                harness.load_tools.return_value = ([SimpleNamespace(name="mock")], [])
+                harness.run_script.return_value = (0, b"")
+                harness.run_tool.return_value = SimpleNamespace(produced=False, timed_out=True)
+                compile_case.return_value = SimpleNamespace(returncode=0, stdout=b"ok")
+                with patch.object(bench.rt, "score_folder", return_value={"scripts": [], "totals": {}}), \
+                        patch.object(bench, "diagnose", side_effect=RuntimeError("boom")):
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(bench.main(args), 1)
+                self.assertIn("diagnose failed", err.getvalue())
+                self.assertIn("diagnose failed (RuntimeError: boom)", (root / "report.md").read_text())
+                self.assertTrue((root / "report.json").exists())
+
+
+class CompileLaunchErrors(unittest.TestCase):
+    def run_with(self, effects):
+        from unittest.mock import patch
+        ok = type("P", (), {"returncode": 0, "stdout": b"\x06ok", "stderr": b""})()
+        side = [ok if e is None else e for e in effects]
+        with patch.object(rt.subprocess, "run", side_effect=side) as run, patch.object(rt.time, "sleep"):
+            try:
+                return rt.compile_source(Path("fake"), b"return 1", 1), run.call_count
+            except rt.CompilerMissing:
+                return "missing", run.call_count
+
+    def test_environment_errors_are_compiler_missing(self):
+        for exc in (FileNotFoundError(), NotADirectoryError(), PermissionError()):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertEqual(self.run_with([exc]), ("missing", 1))
+
+    def test_transient_error_is_retried_once(self):
+        self.assertEqual(self.run_with([OSError("locked"), None]), ((b"\x06ok", None), 2))
+        self.assertEqual(self.run_with([OSError("locked"), OSError("locked")]), ((None, "compile-launch-error"), 2))
+        self.assertEqual(self.run_with([OSError("locked"), FileNotFoundError()]), ("missing", 2))
+
+
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
+    def test_functions_the_compiler_never_creates_are_marked(self):
+        src = b"local a\n(function(x) a = x end)(23)\nlocal f = function(y) return y end\nprint(a, f(1))\n"
+        for level, uncreated in ((1, []), (2, [0])):
+            binary, err = rt.compile_source(COMPILER, src, level)
+            self.assertIsNone(err)
+            chunk = rt.parse(binary, roblox_encoded=False)
+            got = [i for i, p in enumerate(chunk.protos) if p.uncreated]
+            self.assertEqual(got, uncreated, level)
+            missing = rt.compare(chunk, rt.parse(rt.compile_source(COMPILER, b"local a\na = 23\nprint(a, (function(y) return y end)(1))\n", level)[0], roblox_encoded=False))
+            if uncreated:
+                self.assertTrue(next(f for f in missing["functions"] if f["index"] == 0).get("uncreated"))
+
+    def test_repair_joins_a_split_multiple_assignment(self):
+        orig_src = b"local a = {}\nfunction a:add(x)\n\tself.x, a.y = self.x + x, 20\n\treturn self\nend\nreturn a\n"
+        split = b"local a = {}\nfunction a:add(x)\n\tself.x += x\n\ta.y = 20\n\treturn self\nend\nreturn a\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        before = rt.check_source(orig, COMPILER, split)
+        self.assertLess(before["score"], 1.0)
+        fixed = rt.repair(orig, COMPILER, split, before)
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"join": 1})
+        self.assertIn(b"self.x, a.y = self.x + (x), 20", fixed["source"])
+
+    def test_merge_takes_a_function_another_candidate_repairs_to_exact(self):
+        orig_src = (b"local function f(n)\n\treturn n * 2\nend\nlocal t = {}\nfunction t:add(x)\n"
+                    b"\tself.x, t.y = self.x + x, 20\n\treturn self\nend\nreturn f, t\n")  # fmt: skip
+        base = orig_src.replace(b"\tself.x, t.y = self.x + x, 20\n", b"\tlocal v = self.x + x\n\tself.x = v\n\tt.y = 20\n")
+        other = orig_src.replace(b"n * 2", b"n * 3").replace(
+            b"\tself.x, t.y = self.x + x, 20\n", b"\tself.x += x\n\tt.y = 20\n")  # fmt: skip
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        res = rt.pick(rt.parse(binary, roblox_encoded=False), COMPILER, [("a", base), ("b", other)], merge=True)
+        self.assertEqual(res["merged"]["score"], 1.0)
+        self.assertEqual(res["merged"]["repaired"]["kept"], {"spliced": 1})
+        self.assertIn(b"return n * 2", res["merged"]["source"])
+
+    def test_repair_unfolds_a_constant_chain(self):
+        orig_src = b"local x = 10\nx -= 3; x *= 2; x %= 5\nprint(x)\n"
+        folded = b"print((10 - 3) * 2 % 5)\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        fixed = rt.repair(orig, COMPILER, folded, rt.check_source(orig, COMPILER, folded))
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"unfold": 1})
+
+    def test_repair_moves_hoisted_locals_together(self):
+        # the closure captures root and base by value only once both are declared with their value,
+        # so neither move alone makes a function exact
+        orig_src = b'local mode = ...\nlocal root = if mode then "a" else "b"\nlocal base = if mode then mode .. "/" else "x"\n' \
+            b'local function path(name)\n\treturn base .. root .. name\nend\nprint(path("f"))\n'
+        cand = b'local mode = ...\nlocal root\nlocal base\nif mode then\n\troot = "a"\nelse\n\troot = "b"\nend\n' \
+            b'if mode then\n\tbase = mode .. "/"\nelse\n\tbase = "x"\nend\n' \
+            b'local function path(name)\n\treturn base .. root .. name\nend\nprint(path("f"))\n'
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        fixed = rt.repair(orig, COMPILER, cand, rt.check_source(orig, COMPILER, cand))
+        self.assertEqual(fixed["score"], 1.0)
+        self.assertEqual(fixed["kept"], {"hoist": 2})
+
+    def test_repair_keeps_nothing_that_is_only_closer(self):
+        # joining `a = 1` and `b = a + 1` reads the old `a`: closer bytecode, other behaviour
+        orig_src = b"a = 1\nb = a + 1\nprint(a, b, c)\n"
+        cand = b"a = 1\nb = a + 1\nprint(a, b)\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        orig = rt.parse(binary, roblox_encoded=False)
+        before = rt.check_source(orig, COMPILER, cand)
+        fixed = rt.repair(orig, COMPILER, cand, before)
+        self.assertIsNone(fixed["source"])
+        self.assertEqual(fixed["kept"], {})
+
     def test_benchmark_real_scorer_coverage(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -762,10 +1352,45 @@ class WithCompiler(unittest.TestCase):
             self.assertEqual(data["rows"]["fixture"]["scriptWins"], 2)
             self.assertEqual(data["rows"]["fixture"]["cases"], 6)
 
+    def test_benchmark_static_corpus_is_scored_but_never_run(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import roundtrip_bench as bench
+
+        def produce(tool, bc, out, timeout):
+            shutil.copy(FIX / "sample-renamed.luau", out)
+            return SimpleNamespace(produced=True, timed_out=False, crashed=False)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "_load_bench") as loader:
+            root = Path(tmp) / "roblox"
+            root.mkdir()
+            shutil.copy(FIX / "sample.luau", root / "script.luau")
+            harness = loader.return_value
+            harness.load_tools.return_value = ([SimpleNamespace(name="fixture")], [])
+            harness.run_tool.side_effect = produce
+            harness.run_script.return_value = (1, b"")  # a Roblox script fails under plain luau
+            report = Path(tmp) / "report.json"
+            self.assertEqual(bench.main(["--bench-dir", tmp, "--bin", tmp, "--static-corpus", str(root), "--luau", "fake",
+                                         "--luau-compile", str(COMPILER), "--json", str(report)]), 0)
+            harness.run_script.assert_not_called()
+            data = json.loads(report.read_text())
+            self.assertEqual((data["coverage"]["included"], data["coverage"]["notRun"]), (2, 2))
+            row = data["rows"]["fixture"]
+            self.assertEqual((row["roundTripExact"], row["behaves"], row["exactButMisbehaves"]), (2, 0, 0))
+
     def test_check_source_round_trips(self):
         orig = load("sample.bin")
         self.assertEqual(rt.check_source(orig, COMPILER, (FIX / "sample-renamed.luau").read_bytes())["score"], 1.0)
         self.assertLess(rt.check_source(orig, COMPILER, (FIX / "sample-swapped.luau").read_bytes())["score"], 1.0)
+
+    def test_forward_jump_skip_token(self):
+        src = b"local function f(x)\n\tif x then g(1) else g(2) end\n\tg(3)\nend\nreturn f\n"
+        binary, err = rt.compile_source(COMPILER, src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        jumps = [t for p in orig.protos for t in p.flow if t.startswith("j.skip")]  # unconditional JUMP over the else arm
+        self.assertTrue(jumps, [p.flow for p in orig.protos])
+        self.assertEqual(rt.check_source(orig, COMPILER, src)["score"], 1.0)
 
     def test_o2_original_matches_its_source(self):
         orig = load("sample-O2.bin")
@@ -795,6 +1420,52 @@ class WithCompiler(unittest.TestCase):
         patched = rt._splice(base, donor, next(iter(base.span)))
         self.assertEqual(patched.encode(), src)
         self.assertEqual(rt.check_source(orig, COMPILER, patched.encode())["score"], 1.0)
+
+    def test_splice_rejects_destination_name_in_donor(self):
+        base = rt._Layout("(v1) return v1 end", {1: (0, 18)}, {1: ["v1"]})
+        donor_text = "(v1) return u1 + v1 end"
+        donor = rt._Layout(donor_text, {1: (0, len(donor_text))}, {1: ["u1"]})
+        self.assertIsNone(rt._splice(base, donor, 1))
+
+    def test_splice_allows_unoccupied_destination(self):
+        base = rt._Layout("(v1) return v1 end", {1: (0, 18)}, {1: ["v1"]})
+        donor_text = "(p) return u1 + p end"
+        donor = rt._Layout(donor_text, {1: (0, len(donor_text))}, {1: ["u1"]})
+        self.assertEqual(rt._splice(base, donor, 1), "(p) return v1 + p end")
+
+    def test_splice_distinguishes_destination_fields_from_variables(self):
+        base_text = "(p) return v1 end"
+        base = rt._Layout(base_text, {1: (0, len(base_text))}, {1: ["v1"]})
+
+        def splice(text):
+            donor = rt._Layout(text, {1: (0, len(text))}, {1: ["u1"]})
+            return rt._splice(base, donor, 1)
+
+        body = "(p) return {v1 = u1, result = p.v1 + p:v1(u1)} end"
+        wanted = "(p) return {v1 = v1, result = p.v1 + p:v1(v1)} end"
+        self.assertEqual(splice(body), wanted)
+        for name, text in (("u1", body), ("v1", wanted)):
+            source = f"local {name} = 1\nreturn function{text}".encode()
+            binary, err = rt.compile_source(COMPILER, source, 1)
+            self.assertIsNone(err)
+            if name == "u1":
+                orig = rt.parse(binary, roblox_encoded=False)
+            else:
+                self.assertEqual(rt.compare(orig, rt.parse(binary, roblox_encoded=False))["score"], 1)
+        for text in ("(p) return { [v1] = u1 } end", "(p) local v1 = 0 return u1 + v1 end",
+                     "(p) return {v1 = u1, y = v1} end", "(p) return function(v1) return u1 end end"):
+            self.assertIsNone(splice(text), text)
+
+    def test_splice_rejects_implicit_method_self_capture(self):
+        for old, new in (("u1", "self"), ("self", "v1")):
+            for method in ("self", "run"):
+                text = f"(p) function p:{method}() return {old} end return p, {old} end"
+                binary, err = rt.compile_source(COMPILER, f"local {old} = 1\nreturn function{text}".encode(), 1)
+                self.assertIsNone(err)
+                self.assertIsNotNone(binary)
+                donor = rt._Layout(text, {1: (0, len(text))}, {1: [old]})
+                base = rt._Layout(text, {1: (0, len(text))}, {1: [new]})
+                self.assertIsNone(rt._splice(base, donor, 1))
 
     def test_merge_renames_captured_locals_to_the_base_names(self):
         orig_src = b"local count = 0\nlocal step = 2\nlocal function bump(n)\n\tcount = count + n * step\n\treturn count\nend\nreturn bump, step\n"
@@ -841,6 +1512,19 @@ class WithCompiler(unittest.TestCase):
         c = self.TWO.replace(b"y * 3, y - 4, y / 5", b"y")
         res = rt.pick(orig, COMPILER, [("c", c), ("b", b)])
         self.assertEqual((res["best"], res["pickedBy"]), ("b", "score"))
+
+    def test_no_exact_candidate_yields_to_one_at_least_as_close_everywhere(self):
+        orig = self._two()
+        a = self.TWO.replace(b"x + 1", b"x + 2").replace(b"y / 5", b"y / 6")  # f and g wrong
+        b = self.TWO.replace(b"y / 5", b"y / 6")  # only g wrong, the same way
+        margin, rt.TRUST_MARGIN = rt.TRUST_MARGIN, 1.0  # inside the trust margin whatever the gap
+        try:
+            res = rt.pick(orig, COMPILER, [("a", a), ("b", b)], merge=True)
+        finally:
+            rt.TRUST_MARGIN = margin
+        self.assertLess(res["bestScore"], 1.0)
+        self.assertEqual((res["best"], res["pickedBy"]), ("b", "dominates"))
+        self.assertEqual(res["merged"]["swapped"], {})
 
     def test_merge_into_a_guess_takes_only_exact_functions(self):
         orig = self._two()
@@ -907,6 +1591,20 @@ class WithCompiler(unittest.TestCase):
         self.assertIn("1", example)
         self.assertEqual(rt.difference_kind(fa, fc)[0], "signature: upvalues")
         self.assertEqual(rt.difference_kind(fa, None)[0], "missing in the candidate")
+
+    def test_difference_kind_shows_the_flow_origin(self):
+        def fn(src):
+            binary, err = rt.compile_source(COMPILER, src, 1)
+            self.assertIsNone(err)
+            ch = rt.parse(binary, roblox_encoded=False)
+            return ch.protos[ch.protos[ch.main].children[0]]
+
+        fa = fn(b"return function(a, b) return a end\n")
+        fb = fn(b"return function(a, b) return b end\n")
+        self.assertEqual(fa.tokens, fb.tokens)
+        kind, example = rt.difference_kind(fa, fb)
+        self.assertNotEqual(kind, "no difference")
+        self.assertNotEqual(example.split(" -> ")[0], example.split(" -> ")[1], example)
 
     def test_capture_origin_is_judged_in_the_parent_not_the_closure(self):
         orig_src = b"local function f()\n\tlocal x = g()\n\treturn function() return x end\nend\nreturn f\n"
@@ -975,6 +1673,25 @@ class CorpusValidation(unittest.TestCase):
                 with self.subTest(path=bad), contextlib.redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(bench.main(args + ["--corpus", str(bad)]), 2)
                     self.assertIn(str(bad), err.getvalue())
+
+
+@unittest.skipUnless(COMPILER, "luau-compile not found")
+class UnreachedFunctions(unittest.TestCase):
+    def test_functions_no_closure_reaches_are_paired_with_the_candidates(self):
+        # O2 keeps the body of an inlined call; a decompiler can keep it in dead code
+        # (one with upvalues stays below exact: what they refer to cannot be proven)
+        orig_src = b"print((function(x) return x * 2 end)(20))\n"
+        kept = b"print(40)\nif false then\n\tlocal _ = function(x) return x * 2 end\nend\n"
+        wrong = kept.replace(b"x * 2", b"x * 3")
+        binary, err = rt.compile_source(COMPILER, orig_src, 2)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        dead = [i for i in range(len(orig.protos)) if i != orig.main]
+        for cand, exact in ((kept, True), (wrong, False)):
+            res = rt.check_source(orig, COMPILER, cand)
+            got = next(f for f in res["functions"] if f["index"] == dead[0])
+            self.assertEqual(got["score"] >= 1.0, exact, cand)
+            self.assertIsNotNone(got.get("candidateIndex"))
 
 
 if __name__ == "__main__":

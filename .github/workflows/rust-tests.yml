@@ -1,0 +1,75 @@
+name: Rust tests
+
+# Runs the Rust gates of Release.ps1 (fmt, clippy, tests) on the runner, since the cloud
+# sessions cannot reach crates.io. Windows, like the release: process.rs is Windows-only.
+on:
+  push:
+    branches: [master]
+    paths:
+      - "dev/src/**"
+      - "dev/tests/**"
+      - "dev/vendor/**"
+      - "dev/Cargo.toml"
+      - "dev/Cargo.lock"
+      - ".github/workflows/rust-tests.yml"
+  pull_request:
+    paths:
+      - "dev/src/**"
+      - "dev/tests/**"
+      - "dev/vendor/**"
+      - "dev/Cargo.toml"
+      - "dev/Cargo.lock"
+      - ".github/workflows/rust-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: dev
+    env:
+      # Pinned so a lint added by a newer clippy cannot fail untouched code; bump on purpose.
+      RUST_TOOLCHAIN: "1.97.0"
+    steps:
+      - name: Keep committed line endings
+        working-directory: .
+        run: git config --global core.autocrlf false
+
+      # The runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...); tests that
+      # compare resolved folder paths need the long form.
+      - name: Long TEMP path
+        working-directory: .
+        run: |
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component clippy,rustfmt
+          rustup default $env:RUST_TOOLCHAIN
+          cargo --version
+
+      - name: format-rust
+        run: cargo fmt --package rbxl-script-extractor --check
+
+      - name: rust-tests
+        if: ${{ !cancelled() }}
+        run: cargo test --all-targets --locked
+
+      - name: clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --all-targets --locked -- -D warnings

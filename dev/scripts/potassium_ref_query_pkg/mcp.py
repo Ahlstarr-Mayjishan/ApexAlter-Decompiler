@@ -335,6 +335,9 @@ _LOOKUP_SECTIONS = {
     "health": ("get_decompile_health", None, 30),
     "areas": ("get_areas", None, 40),
     "features": ("get_features", None, 20),
+    "animation": ("get_animation_hooks", None, 40),
+    "keybinds": ("get_keybinds", None, 40),
+    "prompts": ("get_prompts", None, 40),
 }
 
 _COMPOSITE_TOOLS = [
@@ -354,7 +357,7 @@ _COMPOSITE_TOOLS = [
     },
     {
         "name": "trace",
-        "description": "Graph tracing. mode=dependencies: N-hop requires/requiredBy. mode=callers: deep remote callers. mode=impact: blast radius of changing a script. mode=path: shortest path from query to target. mode=subgraph: N-hop neighborhood as compact arrows, Mermaid or JSON (format, max_nodes).",
+        "description": "Graph tracing. mode=dependencies: N-hop requires/requiredBy. mode=callers: deep remote callers. mode=impact: blast radius of changing a script. mode=path: shortest path from query to target with scriptId/line per step. Falls back to undirected traversal if needed; reversed steps do not imply causality. mode=subgraph: N-hop neighborhood as compact arrows, Mermaid or JSON (format, max_nodes).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -406,7 +409,7 @@ _COMPOSITE_TOOLS = [
 
 _COMPOSITE_TOOLS.append({
     "name": "lookup",
-    "description": "Read one precomputed section of the game reference, filtered by query. section=mechanics: tags, attributes, keybinds, loops, signals, marketplace IDs, services, data tables (filter: that category). flows: execution flows. state_bus: attribute/tag writers, readers, listeners. classes: OOP metatable classes. ui: ScreenGui -> button -> script -> remote. surface: interaction surface (filter: domain). runtime: gameContext captured at export (filter: modules|config|attributes|connections|scripts|all). health: decompile coverage, provenance, low-readability scripts. areas: coverage map per area (network, UI, state, player data, ECS...) and detected libraries with versions. features: named game systems (Shop, Combat ...) across client and server with triggers, remotes and button -> remote -> server handler chains; a query naming one system returns it whole with a Mermaid diagram.",
+    "description": "Read one precomputed section of the game reference, filtered by query. section=mechanics: tags, attributes, keybinds, loops, signals, marketplace IDs, services, data tables (filter: that category). flows: execution flows. state_bus: attribute/tag writers, readers, listeners. classes: OOP metatable classes. ui: ScreenGui -> button -> script -> remote. surface: interaction surface (filter: domain). runtime: gameContext captured at export (filter: modules|config|attributes|connections|scripts|all). health: decompile coverage, provenance, low-readability scripts. areas: coverage map per area (network, UI, state, player data, ECS...) and detected libraries with versions. features: named game systems (Shop, Combat ...) across client and server with triggers, remotes and button -> remote -> server handler chains; a query naming one system returns it whole with a Mermaid diagram. keybinds: input actions, keys, state, handler spans and downstream remotes/attributes. prompts: ProximityPrompts (path, action/object text, key, hold seconds, handler file:line, remote/attr effect, Kind = ClientHoldTween|ServerChannelled|Instant|?). animation: GetMarkerReachedSignal / KeyframeReached hooks (script, line, marker, animation, first remote or call in the handler).",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -545,7 +548,8 @@ for _tool in _ALL_TOOLS + _COMPOSITE_TOOLS + _BRAIN_TOOLS:
                 _pschema["maximum"] = _BOUND_DEFAULTS[_pname]
 
 MAX_RESPONSE_BYTES = 24000
-# Heavy list-style tools accept budget_bytes (default 12000, 2000..60000) and shrink by value via index.fit_to_budget.
+# Heavy list-style tools accept budget_bytes (default 12000, 2000..60000) and shrink via index.fit_to_budget,
+# least relevant to the call's query first.
 _BUDGETED_TOOLS = frozenset({
     "get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_protocol", "get_game_brain",
     "get_remote_protocol", "get_packet_protocol", "lookup",
@@ -554,7 +558,7 @@ for _tool in _ALL_TOOLS + _COMPOSITE_TOOLS:
     if _tool["name"] in _BUDGETED_TOOLS:
         _tool["inputSchema"].setdefault("properties", {})["budget_bytes"] = {
             "type": "integer",
-            "description": "Max JSON size of the reply (default 12000, min 2000, max 60000). Longest nested lists/strings are shortened first; a trimmed reply carries truncated/omitted counts.",
+            "description": "Max JSON size of the reply (default 12000, min 2000, max 60000). Items least relevant to query are cut first; a trimmed reply lists omitted counts and omittedNames to refetch via query.",
             "default": BUDGET_DEFAULT_BYTES, "minimum": 2000, "maximum": 60000,
         }
 _BUDGET_HINT = "Response was trimmed; pass a narrower query or smaller limit (or a more specific mode/view) to see more."
@@ -712,7 +716,7 @@ def _fit_budget(data, max_bytes: int = MAX_RESPONSE_BYTES):
 def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
     data = _dispatch_tool_raw(index, name, args)
     if name in _BUDGETED_TOOLS and isinstance(data, dict):
-        data = fit_to_budget(data, args.get("budget_bytes", BUDGET_DEFAULT_BYTES))
+        data = fit_to_budget(data, args.get("budget_bytes", BUDGET_DEFAULT_BYTES), str(args.get("query", "") or ""))
     return data
 
 
@@ -822,6 +826,12 @@ def _dispatch_legacy(index: GameRefIndex, name: str, args: dict) -> dict:
             str(args.get("direction", "both")),
             bool(args.get("include_libraries", False)),
         )
+    if name == "get_prompts":
+        return index.get_prompts(str(args.get("query", "")), int(args.get("limit", 40)))
+    if name == "get_keybinds":
+        return index.get_keybinds(str(args.get("query", "")), int(args.get("limit", 40)))
+    if name == "get_animation_hooks":
+        return index.get_animation_hooks(str(args.get("query", "")), int(args.get("limit", 40)))
     if name == "get_areas":
         return index.get_areas(str(args.get("query", "")), int(args.get("limit", 40)))
     if name == "get_ui_map":
@@ -893,7 +903,8 @@ def _stat_sig(path: Path):
         st = os.stat(path)
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size)
+    # Atomic replacement may preserve both timestamp and size.
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def _ref_dir_of(active: Path) -> Path:
@@ -942,13 +953,40 @@ class _IndexHolder:
         if resolved is None:
             raise QueryError(f"Invalid live-status.json under {self.path}")
         active, live = resolved
-        self.index = GameRefIndex(active, fast=True)
-        self._active, self._live = active, live
-        self._sig = self._signature(active, live)
+        self.index, self._active, self._live, self._sig = self._open_stable(active, live, self._signature(active, live))
         self._sync_overlay()
         if prewarm:
             self._prewarm_thread = threading.Thread(target=self._prewarm_loop, args=(prewarm_interval,), name="mcp-prewarm", daemon=True)
             self._prewarm_thread.start()
+
+    def _open_stable(self, active, live, sig):
+        # Never label an old SQLite handle with a newer snapshot's signature.
+        # Retry once if publication overlapped opening the index.
+        for attempt in range(2):
+            try:
+                index = GameRefIndex(active, fast=True)
+            except (OSError, QueryError, ValueError):
+                # A generation can be retired before its files are opened.
+                resolved = self._resolve() if attempt == 0 else None
+                if resolved is None or self._signature(*resolved) == sig:
+                    raise
+                active, live = resolved
+                sig = self._signature(active, live)
+                continue
+            try:
+                resolved = self._resolve()
+                if resolved is None:
+                    raise QueryError("Workspace status unavailable during index open")
+                active, live = resolved
+                current = self._signature(active, live)
+            except Exception:
+                _close_index(index)
+                raise
+            if sig == current:
+                return index, active, live, sig
+            _close_index(index)
+            sig = current
+        raise QueryError("Workspace changed repeatedly during index open")
 
     def _prewarm_once(self) -> bool:
         """Stage a fully loaded index for the current signature if neither the live index nor the staged one is warm for it."""
@@ -1053,7 +1091,15 @@ class _IndexHolder:
                     _close_index(old)
                 self._sync_overlay()
                 return self.index
-            new = warm if warm is not None else GameRefIndex(active, fast=True)
+            if warm is None:
+                new, active, live, sig = self._open_stable(active, live, sig)
+                if sig == self._sig:
+                    _close_index(new)
+                    self._live = live
+                    self._sync_overlay()
+                    return self.index
+            else:
+                new = warm
         except Exception:
             return self.index
         old = self.index

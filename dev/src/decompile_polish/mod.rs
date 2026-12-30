@@ -10,6 +10,7 @@ pub mod deobf;
 pub mod lexer;
 pub mod params;
 pub mod renamer;
+pub(crate) mod roblox_api;
 pub mod types;
 
 use cleanup::{
@@ -23,7 +24,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use types::{InferredFunctionSig, infer_function_signatures, inject_inferred_param_comments};
+use types::{InferredFunctionSig, InferredLocal, infer_types, inject_type_comments};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +33,8 @@ pub struct PolishResult {
     pub changed: bool,
     pub renames: BTreeMap<String, String>,
     pub inferred_signatures: Vec<InferredFunctionSig>,
+    /// `local` declarations typed from the Roblox API (see `types::infer_api_types`).
+    pub inferred_locals: Vec<InferredLocal>,
     pub obfuscation: ObfuscationFingerprint,
     pub decoded_obfuscated_literals: usize,
     pub metrics: SourceQualityMetrics,
@@ -66,7 +69,8 @@ pub fn polish_luau_source(source: &str) -> PolishResult {
     polish_luau_source_with_options(source, false)
 }
 
-/// Polish one decompiled Luau source string, optionally inserting `-- @inferred-params` annotations.
+/// Polish one decompiled Luau source string, optionally inserting `-- @inferred-params` and
+/// `-- @inferred-locals` annotations.
 pub fn polish_luau_source_with_options(source: &str, annotate_types: bool) -> PolishResult {
     let provenance = detect_provenance(source);
     let total_lines = source.lines().count();
@@ -109,9 +113,9 @@ pub fn polish_luau_source_with_options(source: &str, annotate_types: bool) -> Po
     } else {
         tokens_after_sc
     };
-    let inferred_signatures = infer_function_signatures(&after_obf, &tokens_after_obf);
+    let (inferred_signatures, inferred_locals) = infer_types(&after_obf, &tokens_after_obf);
     let final_src = if annotate_types {
-        inject_inferred_param_comments(&after_obf, &inferred_signatures).0
+        inject_type_comments(&after_obf, &inferred_signatures, &inferred_locals).0
     } else {
         after_obf
     };
@@ -126,6 +130,7 @@ pub fn polish_luau_source_with_options(source: &str, annotate_types: bool) -> Po
         changed,
         renames: renamed.renames.clone(),
         inferred_signatures,
+        inferred_locals,
         obfuscation,
         decoded_obfuscated_literals,
         metrics: SourceQualityMetrics {

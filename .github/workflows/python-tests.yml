@@ -96,3 +96,7 @@ jobs:
       - name: luau-names
         if: ${{ !cancelled() }}
         run: python -I -B tests\luau_names.py
+
+      - name: mcp-reply-sizes
+        if: ${{ !cancelled() }}
+        run: python -I -B tests\mcp_reply_sizes.py --report "$env:RUNNER_TEMP\qa\MCP-REPLY-SIZES.json"
