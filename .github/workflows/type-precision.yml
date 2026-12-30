@@ -6,6 +6,11 @@ name: Type precision
 on:
   push:
     branches: [claude/type-precision*]
+  pull_request:
+    paths:
+      - "dev/src/decompile_polish/types.rs"
+      - "dev/scripts/type_precision.py"
+      - ".github/workflows/type-precision.yml"
   workflow_dispatch:
 
 permissions:
@@ -26,13 +31,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-
-      - name: Bench files (master, else PR #9 branch)
-        run: |
-          if [[ ! -d dev/bench ]]; then
-            git fetch -q --depth 1 origin claude/decompiler-bench
-            git checkout -q FETCH_HEAD -- dev/bench
-          fi
 
       - name: Build the polisher
         working-directory: dev
