@@ -54,4 +54,5 @@ jobs:
         run: |
           python -I dev/scripts/type_precision.py --polish-bin dev/target/release/potassium-rojo-tui.exe \
             --luau "$RUNNER_TEMP/bin/luau/luau.exe" --corpus dev/bench/corpus --corpus conformance \
+            --roblox-corpus dev/tests/fixtures/roblox_types \
             --json type-precision.json | tee -a "$GITHUB_STEP_SUMMARY"

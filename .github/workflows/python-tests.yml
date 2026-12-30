@@ -85,6 +85,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: python -I -B tests\luau_roundtrip.py
 
+      - name: type-precision-unit
+        if: ${{ !cancelled() }}
+        run: python -I -B tests\type_precision.py
+
       - name: reference-analysis
         if: ${{ !cancelled() }}
         run: python -I -B tests\reference_analysis.py --report "$env:RUNNER_TEMP\qa\REFERENCE-ANALYSIS.json" --benchmark 0

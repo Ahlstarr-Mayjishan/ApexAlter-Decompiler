@@ -250,10 +250,9 @@ pub fn infer_types(src: &str, tokens: &[Token]) -> (Vec<InferredFunctionSig>, Ve
                 ev.instance_like = true;
             }
 
-            // `pairs(param)` / `ipairs(param)` / `table.insert(param, ...)` / `#param`
-            if prev == Some("#") {
-                ev.table_list = true;
-            } else if prev == Some("(") && pos >= body_start + 2 {
+            // `pairs(param)` / `ipairs(param)` / `table.insert(param, ...)`
+            // (`#param` is intentionally excluded: `#s` is equally common on strings.)
+            if prev == Some("(") && pos >= body_start + 2 {
                 match s(pos - 2) {
                     Some("pairs" | "ipairs" | "unpack") => ev.table_list = true,
                     Some("type" | "typeof") => ev.type_tested = true,
@@ -952,6 +951,17 @@ mod lesson_tests {
         let out = polish_luau_source_with_options(src, true).source;
         assert_eq!(out.matches("@inferred-params").count(), 1, "{out}");
         assert!(out.contains("-- @inferred-params p2: number"), "{out}");
+    }
+
+    #[test]
+    fn length_operator_does_not_force_table_type_over_strings() {
+        let src = "local function isEmpty(p1)\n\treturn #p1 == 0\nend\n\
+            local function trimHead(p2)\n\tif #p2 == 0 then return p2 end\n\treturn p2:sub(2, #p2)\nend\n\
+            local function pushItem(p3, p4)\n\ttable.insert(p3, p4)\nend\n";
+        let out = polish_luau_source_with_options(src, true).source;
+        assert!(!out.contains("p1:"), "{out}");
+        assert!(out.contains("-- @inferred-params p2: string"), "{out}");
+        assert!(out.contains("-- @inferred-params p3: { any }"), "{out}");
     }
 
     #[test]
