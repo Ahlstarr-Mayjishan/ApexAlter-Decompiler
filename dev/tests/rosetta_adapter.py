@@ -59,6 +59,51 @@ class AdapterTests(unittest.TestCase):
                 bench.compare(base, bad)
 
     @unittest.skipUnless(shutil.which("luau-compile"), "requires luau-compile")
+    def test_strict_source_bypasses_structural_picker(self):
+        path = self.root / "case.luauc"
+        code = b"print(42)"
+        path.write_bytes(bench.rt.compile_source(Path("luau-compile"), code, 1)[0])
+        with patch.object(bench, "source", return_value=code) as engine:
+            self.assertEqual(bench.decompile("apex", path, False), code)
+            engine.assert_called_once_with("sunberry", path, False)
+
+    @unittest.skipUnless(shutil.which("luau-compile"), "requires luau-compile")
+    def test_fallback_if_primary_unavailable(self):
+        path = self.root / "case.luauc"
+        code = b"print(42)"
+        path.write_bytes(bench.rt.compile_source(Path("luau-compile"), code, 1)[0])
+        for failure in (None, b"  ", FileNotFoundError(), subprocess.TimeoutExpired("sunberry", 10),
+                        subprocess.CalledProcessError(3, "sunberry")):
+            with self.subTest(failure=failure), patch.object(
+                bench, "source", side_effect=[failure, None, code]
+            ):
+                self.assertEqual(bench.decompile("apex", path, False), code)
+
+    def test_recovery_signals(self):
+        from types import SimpleNamespace
+
+        def chunk(calls, typed=False, named=False):
+            proto = SimpleNamespace(tokens=["nc:move"] * calls,
+                                    types=bench.rt.TypeInfo(params=["number"]) if typed else None,
+                                    upvalue_names=["n"] if named else [])
+            return SimpleNamespace(protos=[proto])
+
+        for typed, named, count, expected in [
+            (False, False, 32, True), (False, False, 38, False),
+            (True, False, 42, False), (True, True, 42, True)
+        ]:
+            with patch.object(bench.rt, "parse", return_value=chunk(count)):
+                self.assertEqual(bench.needs_recovery(chunk(42, typed, named), b"compiled"), expected)
+
+    def test_nasty1321_guard(self):
+        data = dict(suite={"tier": "correct", "name": "rosetta-8"}, profiles=["O1g2+k663"],
+                    sections=[{"id": "generated", "tests": [{"name": "nasty1321", "results": "w"}]}])
+        with self.assertRaisesRegex(ValueError, "nasty1321"):
+            bench.check_regression(data)
+        data["sections"][0]["tests"][0]["results"] = "p"
+        bench.check_regression(data)
+
+    @unittest.skipUnless(shutil.which("luau-compile"), "requires luau-compile")
     def test_real_picker_rejects_broken_source(self):
         source = b"print(42)"
         path = self.root / "one file.luauc"
