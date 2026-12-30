@@ -232,6 +232,23 @@ jobs:
             --json results/roblox-sunberry-first.json --md results/roblox-sunberry-first.md
           { echo; echo "## Roblox code with Sunberry trusted first (round trip only)"; cat results/roblox-sunberry-first.md; } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: PROBE Fission trusted first (bench and Roblox)
+        run: |
+          python -I dev/scripts/roundtrip_bench.py --bench-dir dev/bench --bin bin \
+            --luau bin/luau/luau --luau-compile bin/luau/luau-compile \
+            --only fission,sunberry,tovek,unluac \
+            --corpus dev/bench/corpus --corpus conformance \
+            --timeout 10 --run-timeout 5 --jobs 4 \
+            --json results/bench-fission-first.json --md results/bench-fission-first.md
+          python -I dev/scripts/roundtrip_bench.py --bench-dir dev/bench --bin bin \
+            --luau bin/luau/luau --luau-compile bin/luau/luau-compile \
+            --only fission,sunberry,tovek,unluac \
+            --static-corpus "Roblox scripts" \
+            --static-corpus dev/tests/fixtures/blink --static-corpus dev/tests/fixtures/zap \
+            --timeout 60 --run-timeout 5 --jobs 4 \
+            --json results/roblox-fission-first.json --md results/roblox-fission-first.md
+          head -4 results/bench-fission-first.md results/roblox-fission-first.md
+
       - uses: actions/upload-artifact@v4
         with:
           name: roundtrip-ensemble
