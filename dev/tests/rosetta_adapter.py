@@ -43,12 +43,50 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(bench.source("fission", self.root, False), b"print(1)")
 
     def test_sunberry_encoding_and_file_output(self):
+        raw_file = self.root / "raw.luauc"
+        raw_file.write_bytes(b"\x06\x00\x00\x01\x00\x00\x00\x00\x01" + bytes([(22 * 227) & 0xFF, 0, 1, 0]) + b"\x00\x00\x00\x00\x00\x00\x00")
         def fake(cmd):
             self.assertIn("--strict", cmd)
             self.assertEqual(cmd[cmd.index("-e") + 1], "203")
             Path(cmd[cmd.index("-o") + 1]).write_bytes(b"print(2)")
         with patch.object(bench, "run", side_effect=fake):
-            self.assertEqual(bench.source("sunberry", self.root, True), b"print(2)")
+            self.assertEqual(bench.source("sunberry", raw_file, True), b"print(2)")
+
+    @unittest.skipUnless(shutil.which("luau-compile"), "requires luau-compile")
+    def test_roblox_encoded_input_unlocks_fission_and_ensemble_fallback(self):
+        code = b'local function f(x)\n\treturn x:GetService("Players")\nend\nreturn f\n'
+        plain, err = bench.rt.compile_source(Path("luau-compile"), code, 1)
+        self.assertIsNone(err)
+        encoded = bench.rt.encode_roblox_opcodes(plain)
+        rbx_path = self.root / "roblox.bin"
+        rbx_path.write_bytes(encoded)
+        seen_bytes = []
+
+        def fake_run(cmd):
+            seen_bytes.append(Path(cmd[-1]).read_bytes())
+            return json.dumps(dict(status="success", output=code.decode())).encode()
+
+        with patch.object(bench, "run", side_effect=fake_run):
+            self.assertEqual(bench.source("fission", rbx_path, True), code)
+        self.assertEqual(seen_bytes, [plain])
+
+        # In apex --roblox mode, when sunberry and tovek fail, fission now recovers the script.
+        calls = []
+        def fake_source(name, path, is_encoded):
+            calls.append((name, is_encoded))
+            return code if name == "fission" else None
+
+        with patch.object(bench, "source", side_effect=fake_source):
+            self.assertEqual(bench.decompile("apex", rbx_path, True), code)
+        self.assertEqual(calls, [("sunberry", True), ("tovek", True), ("fission", True)])
+
+    def test_malformed_roblox_input_exits_with_refusal_code_3(self):
+        bad = self.root / "corrupt.bin"
+        bad.write_bytes(b"RSB1not-zstd-at-all")
+        for mode in ("apex", "fission", "tovek", "sunberry"):
+            p = subprocess.run([sys.executable, "-IB", str(SCRIPTS / "rosetta_adapter.py"),
+                                mode, str(bad), "--roblox"], capture_output=True)
+            self.assertEqual((p.returncode, p.stdout), (3, b""), mode)
 
     def test_regression_guard(self):
         base = dict(suite={"hash": "x"}, score={"passed": 5, "total": 6})
