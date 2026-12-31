@@ -1,5 +1,5 @@
 # Decompiler revisions that CI builds: name, GitHub repo, commit.
 # build_tool.sh reads this file; .github/workflows/tool-pins.yml tests newer commits every week.
 fission SecondNewtonLaw/Fission 8d10085b8444c16e0643433c7a777f34896582e0
-tovek Kiet1308/Tovek ce2ea3325547fa3896f274b68013386338039040
+tovek Kiet1308/Tovek aa7027e943c81ca393cbfc375b728dafb883137c
 sunberry Scrensayol/sunberry dc03520bb1e0ad951e77257196303dd4c043bdbd
