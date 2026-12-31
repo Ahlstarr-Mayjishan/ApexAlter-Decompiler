@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Build one license-clean decompiler (or the Luau CLI) from a pinned commit into OUT/<name>/.
 #
-# Usage: build_tool.sh NAME WORK_DIR OUT_DIR
+# Usage: build_tool.sh NAME WORK_DIR OUT_DIR [COMMIT]
+# COMMIT replaces the pinned one (the weekly check in tool-pins.yml builds newer ones).
 #
 # Used by the benchmark workflows on ubuntu and windows runners (Git Bash on
 # Windows). The workflow step sets up the toolchain first (rustup / dotnet /
 # MSVC environment); this script only clones and builds permissive (MIT /
-# Apache-2.0) tools. No unlicensed (Astra) or AGPL tools are included.
+# Apache-2.0) tools, plus Sunberry (GPL-3.0) as a separate program that is never
+# linked or shipped. No unlicensed (Astra) or AGPL tools are included.
 set -euo pipefail
 
 name="$1"
@@ -25,8 +27,6 @@ jobs="$(nproc 2>/dev/null || echo 2)"
 declare -A SRC=(
   [luau]="luau-lang/luau d87dca357ec377579c12e68651356f7d08fbedfb"          # 0.750, bytecode v14
   [luau-old]="luau-lang/luau 3e1c94ec2c1a077497b7ac21f580745c7aeeefae"      # 0.700, bytecode v6
-  [fission]="SecondNewtonLaw/Fission 8d10085b8444c16e0643433c7a777f34896582e0" # 2026-12-29 head
-  [tovek]="Kiet1308/Tovek ce2ea3325547fa3896f274b68013386338039040"
   [medal]="shrimp-nz/medal 92a4e03bef0d3c2bb0511bdba6c5f95b1df96003"
   [pumbaa]="PumbaaDev/luau-decompiler ee07098c31e11601a9ca434bc12932a4ded65f7b"
   [jte]="jte/lua-decompiler feef0240126d8b0e34db0dff4c63608ccb2aa265"
@@ -35,7 +35,13 @@ declare -A SRC=(
   [deluau]="DanielBenGD/Deluau c368e134267af86367741866c2fe868c129df161"
 )
 
+# The tools of the ensemble are pinned in tool_pins.txt.
+while read -r tool repo sha; do
+  [[ "$tool" == \#* || -z "$tool" ]] || SRC[$tool]="$repo ${sha%$'\r'}"
+done < "$(dirname "${BASH_SOURCE[0]}")/tool_pins.txt"
+
 read -r repo sha <<<"${SRC[$name]:?unknown tool $name}"
+sha="${4:-$sha}"
 src="$work/$name"
 rm -rf "$src"
 git init -q "$src"
@@ -80,6 +86,11 @@ case "$name" in
   tovek)
     cargo_build nightly-2026-06-15 --locked -p luau-lifter
     take "luau-lifter$exe" "target/release/luau-lifter$exe"
+    ;;
+  sunberry)
+    # Its rust-toolchain file picks the compiler.
+    CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_LTO=false cargo build --release -p sunberry
+    take "sunberry$exe" "target/release/sunberry$exe"
     ;;
   medal)
     # Archived, no Cargo.lock. It needs `let_chains` on edition 2021 (gone from late-2025

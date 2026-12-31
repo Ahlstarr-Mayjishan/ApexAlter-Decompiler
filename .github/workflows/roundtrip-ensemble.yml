@@ -5,7 +5,7 @@
 #
 # Third-party decompilers are built and run only here, on the runner. Sunberry
 # (GPL-3.0) is built from its own pinned source as a separate program, never
-# linked or shipped.
+# linked or shipped. Revisions: dev/bench/ci/tool_pins.txt.
 name: Round-trip ensemble
 
 on:
@@ -71,29 +71,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ninja-build
 
       - name: Build
-        if: matrix.tool != 'sunberry'
         run: bash dev/bench/ci/build_tool.sh "${{ matrix.tool }}" "$RUNNER_TEMP/src" "$RUNNER_TEMP/bin"
-
-      # Same pinned revision as rosetta.yml (sunberry 0.9.0 + one commit).
-      - uses: actions/checkout@v4
-        if: matrix.tool == 'sunberry'
-        with:
-          repository: Scrensayol/sunberry
-          ref: dc03520bb1e0ad951e77257196303dd4c043bdbd
-          path: sunberry-src
-          persist-credentials: false
-
-      - name: Build Sunberry (separate GPL program)
-        if: matrix.tool == 'sunberry'
-        working-directory: sunberry-src
-        env:
-          CARGO_PROFILE_RELEASE_DEBUG: 0
-          CARGO_PROFILE_RELEASE_LTO: "false"
-        run: |
-          cargo build --release -p sunberry
-          mkdir -p "$RUNNER_TEMP/bin/sunberry"
-          cp target/release/sunberry "$RUNNER_TEMP/bin/sunberry/"
-          "$RUNNER_TEMP/bin/sunberry/sunberry" --version || true
 
       - uses: actions/upload-artifact@v4
         with:
