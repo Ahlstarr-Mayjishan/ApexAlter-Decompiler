@@ -1,12 +1,17 @@
 # Check that --polish keeps behaviour (dev/scripts/polish_roundtrip.py): Tovek's and Fission's
-# output for the bench corpus and Luau's conformance tests is polished, and every polished file
-# must compile to the same bytecode as before. Decompilers build and run on Linux; the polisher
-# is Windows-only (process.rs), so the check runs on Windows.
+# output for the bench corpus, Luau's conformance tests and Roblox scripts is polished, and every
+# polished file must compile to the same bytecode as before. Decompilers build and run on Linux;
+# the polisher is Windows-only (process.rs), so the check runs on Windows.
 name: Polish round-trip
 
 on:
   push:
     branches: [claude/polish-roundtrip*]
+  pull_request:
+    paths:
+      - "dev/src/decompile_polish/**"
+      - "dev/scripts/polish_roundtrip.py"
+      - ".github/workflows/polish-roundtrip.yml"
   workflow_dispatch:
 
 permissions:
@@ -35,12 +40,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Bench files (master, else PR #9 branch)
-        run: |
-          if [[ ! -d dev/bench ]]; then
-            git fetch -q --depth 1 origin claude/decompiler-bench
-            git checkout -q FETCH_HEAD -- dev/bench
-          fi
       - name: Rust toolchain
         if: matrix.rust
         run: rustup toolchain install ${{ matrix.rust }} --profile minimal ${{ matrix.rust_extra }}
@@ -71,12 +70,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Bench files (master, else PR #9 branch)
-        run: |
-          if [[ ! -d dev/bench ]]; then
-            git fetch -q --depth 1 origin claude/decompiler-bench
-            git checkout -q FETCH_HEAD -- dev/bench
-          fi
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -96,11 +89,13 @@ jobs:
       - name: Decompile at O1 and O2
         run: |
           mkdir -p decompiled/tovek decompiled/fission bc
-          for f in dev/bench/corpus/*.luau conformance/*.luau; do
+          for f in dev/bench/corpus/*.luau conformance/*.luau "Roblox scripts"/*.luau dev/tests/fixtures/blink/*.luau dev/tests/fixtures/zap/*.luau; do
+            [[ -f "$f" ]] || continue
             stem="$(basename "$(dirname "$f")")__$(basename "$f" .luau)"
+            stem="${stem// /_}"
             for o in 1 2; do
               bin/luau/luau-compile --binary -O$o -g1 "$f" > "bc/${stem}__O$o.bin" || continue
-              timeout 10 bin/tovek/luau-lifter "bc/${stem}__O$o.bin" > "decompiled/tovek/${stem}__O$o.luau" 2>/dev/null || rm -f "decompiled/tovek/${stem}__O$o.luau"
+              timeout 30 bin/tovek/luau-lifter "bc/${stem}__O$o.bin" > "decompiled/tovek/${stem}__O$o.luau" 2>/dev/null || rm -f "decompiled/tovek/${stem}__O$o.luau"
             done
           done
           timeout 600 bin/fission/Fission.Batch --kind bytecode --no-ir --out fission.jsonl bc || true
@@ -133,12 +128,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Bench files (master, else PR #9 branch)
-        run: |
-          if [[ ! -d dev/bench ]]; then
-            git fetch -q --depth 1 origin claude/decompiler-bench
-            git checkout -q FETCH_HEAD -- dev/bench
-          fi
       - uses: actions/download-artifact@v4
         with:
           name: decompiled

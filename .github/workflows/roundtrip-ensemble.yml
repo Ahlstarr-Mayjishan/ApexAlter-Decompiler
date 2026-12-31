@@ -1,18 +1,25 @@
 # Measure the per-function ensemble (dev/scripts/luau_roundtrip.py) on the
-# decompiler bench corpus: which decompiler wins each function, how many
-# functions nobody gets right, and whether the merged source behaves.
+# decompiler bench corpus and Roblox scripts: which decompiler wins each
+# function, how many functions nobody gets right, and whether the merged source
+# behaves.
 #
-# The corpus, conformance prep and build script live in dev/bench on the
-# claude/decompiler-bench branch (PR #9) until that PR is merged; this workflow
-# takes them from master if present, otherwise from that branch. Third-party
-# decompilers are built and run only here, on the runner. Sunberry (GPL-3.0) is
-# built from its own pinned source as a separate program, never linked or shipped.
+# Third-party decompilers are built and run only here, on the runner. Sunberry
+# (GPL-3.0) is built from its own pinned source as a separate program, never
+# linked or shipped. Revisions: dev/bench/ci/tool_pins.txt.
 name: Round-trip ensemble
 
 on:
   push:
     branches: [claude/roundtrip-ensemble, claude/ensemble-*]
     paths:
+      - "dev/bench/**"
+      - "dev/scripts/luau_roundtrip.py"
+      - "dev/scripts/roundtrip_bench.py"
+      - "dev/tests/luau_roundtrip.py"
+      - ".github/workflows/roundtrip-ensemble.yml"
+  pull_request:
+    paths:
+      - "dev/bench/**"
       - "dev/scripts/luau_roundtrip.py"
       - "dev/scripts/roundtrip_bench.py"
       - "dev/tests/luau_roundtrip.py"
@@ -47,22 +54,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Bench files (master, else PR #9 branch)
-        run: |
-          if [[ ! -d dev/bench ]]; then
-            git fetch -q --depth 1 origin claude/decompiler-bench
-            git checkout -q FETCH_HEAD -- dev/bench
-          fi
-
-      # dev/bench/ci/build_tool.sh still pins Fission to 518b9b2 (2026-12-12).
-      # Build the 2026-12-29 head instead: it gets more functions exact on
-      # both the bench and Roblox code.
-      - name: Fission pin (2026-12-29)
-        if: matrix.fission
-        run: |
-          sed -i 's/518b9b24bb4340370d56e6452e72f1e7d02be2f0/8d10085b8444c16e0643433c7a777f34896582e0/' dev/bench/ci/build_tool.sh
-          grep -q 8d10085b8444c16e0643433c7a777f34896582e0 dev/bench/ci/build_tool.sh
-
       - name: Rust toolchain
         if: matrix.rust
         run: |
@@ -80,29 +71,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ninja-build
 
       - name: Build
-        if: matrix.tool != 'sunberry'
         run: bash dev/bench/ci/build_tool.sh "${{ matrix.tool }}" "$RUNNER_TEMP/src" "$RUNNER_TEMP/bin"
-
-      # Same pinned revision as rosetta.yml (sunberry 0.9.0 + one commit).
-      - uses: actions/checkout@v4
-        if: matrix.tool == 'sunberry'
-        with:
-          repository: Scrensayol/sunberry
-          ref: dc03520bb1e0ad951e77257196303dd4c043bdbd
-          path: sunberry-src
-          persist-credentials: false
-
-      - name: Build Sunberry (separate GPL program)
-        if: matrix.tool == 'sunberry'
-        working-directory: sunberry-src
-        env:
-          CARGO_PROFILE_RELEASE_DEBUG: 0
-          CARGO_PROFILE_RELEASE_LTO: "false"
-        run: |
-          cargo build --release -p sunberry
-          mkdir -p "$RUNNER_TEMP/bin/sunberry"
-          cp target/release/sunberry "$RUNNER_TEMP/bin/sunberry/"
-          "$RUNNER_TEMP/bin/sunberry/sunberry" --version || true
 
       - uses: actions/upload-artifact@v4
         with:
@@ -123,29 +92,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Bench files (master, else PR #9 branch)
-        run: |
-          if [[ ! -d dev/bench ]]; then
-            git fetch -q --depth 1 origin claude/decompiler-bench
-            git checkout -q FETCH_HEAD -- dev/bench
-          fi
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Add Sunberry to the bench list
-        run: |
-          python -I - <<'PY'
-          import json, pathlib
-          path = pathlib.Path("dev/bench/decompilers.json")
-          tools = json.loads(path.read_text())
-          if not any(t["name"] == "sunberry" for t in tools):
-              tools.append({"name": "sunberry", "exe": "sunberry/sunberry",
-                            "args": ["decompile", "-n", "script", "-e", "1", "-i", "{in}", "-o", "{out}"],
-                            "output": "file", "note": "Scrensayol/sunberry, Rust (GPL-3.0), separate program"})
-              path.write_text(json.dumps(tools, indent=1))
-          PY
 
       - uses: actions/download-artifact@v4
         with:
@@ -167,9 +116,8 @@ jobs:
           git -C luau-src checkout -q FETCH_HEAD
           python -I dev/bench/prepare_conformance.py luau-src conformance --luau bin/luau/luau
 
-      # Same corpus twice: without Sunberry (the ensemble as it was) and with it,
-      # so the gain is measured in one run on identical inputs. Sunberry goes
-      # first (trusted): on the bench that gave 704 exact functions, last gave 703.
+      # Same corpus twice: without Sunberry and with Sunberry trusted first,
+      # so the gain is measured in one run on identical inputs.
       - name: Ensemble without Sunberry
         run: |
           mkdir -p results
@@ -192,7 +140,7 @@ jobs:
           { echo; echo "## With Sunberry (trusted first)"; cat results/ensemble.md; } >> "$GITHUB_STEP_SUMMARY"
 
       # Roblox code needs `game`, so plain luau cannot run it: these are scored by
-      # round trip only. The bench corpus is test code; this shows real scripts.
+      # round trip only. Measure both without and with Sunberry trusted first.
       - name: Ensemble on Roblox code (round trip only)
         run: |
           python -I dev/scripts/roundtrip_bench.py --bench-dir dev/bench --bin bin \
@@ -201,8 +149,16 @@ jobs:
             --static-corpus "Roblox scripts" \
             --static-corpus dev/tests/fixtures/blink --static-corpus dev/tests/fixtures/zap \
             --timeout 60 --run-timeout 5 --jobs 4 \
+            --json results/roblox-without-sunberry.json --md results/roblox-without-sunberry.md
+          { echo; echo "## Roblox code without Sunberry (round trip only)"; cat results/roblox-without-sunberry.md; } >> "$GITHUB_STEP_SUMMARY"
+          python -I dev/scripts/roundtrip_bench.py --bench-dir dev/bench --bin bin \
+            --luau bin/luau/luau --luau-compile bin/luau/luau-compile \
+            --only sunberry,tovek,fission,unluac \
+            --static-corpus "Roblox scripts" \
+            --static-corpus dev/tests/fixtures/blink --static-corpus dev/tests/fixtures/zap \
+            --timeout 60 --run-timeout 5 --jobs 4 \
             --json results/roblox.json --md results/roblox.md
-          { echo; echo "## Roblox code (round trip only)"; cat results/roblox.md; } >> "$GITHUB_STEP_SUMMARY"
+          { echo; echo "## Roblox code with Sunberry (round trip only)"; cat results/roblox.md; } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:

@@ -1,0 +1,157 @@
+# Every week: build the newest Fission, Tovek and Sunberry commits, score the ensemble with
+# them against the pinned ones (dev/bench/ci/tool_pins.txt) on the same inputs, and open a
+# draft pull request with new pins when the ensemble gets better (dev/scripts/tool_pins.py).
+#
+# The new commits are unreviewed code, so build and measure have a read-only token and no
+# secrets. Only the propose job can write; it runs none of that code and takes the commits
+# from resolve and whole numbers from measure. Opening the pull request needs Settings >
+# Actions > General > "Allow GitHub Actions to create and approve pull requests".
+name: Tool pins
+
+on:
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [claude/tool-pins*]
+    paths:
+      - "dev/scripts/tool_pins.py"
+      - ".github/workflows/tool-pins.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tool-pins-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      newer: ${{ steps.newer.outputs.newer }}
+      builds: ${{ steps.newer.outputs.builds }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: newer
+        shell: bash
+        run: |
+          newer="$(python3 -I dev/scripts/tool_pins.py resolve)"
+          echo "Newer than the pins: $newer" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "newer=$newer" >> "$GITHUB_OUTPUT"
+          jq -c '[("luau", "unluac", "fission", "tovek", "sunberry") | {tool: ., set: "pinned", sha: ""}]
+                 + [to_entries[] | {tool: .key, set: "newest", sha: .value}] | "builds=\(.)"' -r <<<"$newer" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.newer != '{}'
+    name: build ${{ matrix.tool }} (${{ matrix.set }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.builds) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: matrix.tool == 'tovek'
+        run: rustup toolchain install nightly-2026-06-15 --profile minimal --component rust-src --target wasm32-unknown-unknown
+      - if: matrix.tool == 'fission'
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: "3.31.6"
+      - if: matrix.tool == 'fission'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: bash dev/bench/ci/build_tool.sh "${{ matrix.tool }}" "$RUNNER_TEMP/src" "$RUNNER_TEMP/bin" ${{ matrix.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.set }}-${{ matrix.tool }}
+          path: ${{ runner.temp }}/bin
+          if-no-files-found: error
+          retention-days: 1
+
+  measure:
+    needs: [resolve, build]
+    # A newest commit that does not build only drops out of the comparison.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      measured: ${{ steps.measure.outputs.measured }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pinned-*
+          path: pinned
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: newest-*
+          path: newest
+          merge-multiple: true
+      - name: Conformance tests from Luau 0.750
+        run: |
+          mkdir -p newest
+          chmod -R +x pinned newest
+          git init -q luau-src
+          git -C luau-src fetch -q --depth 1 https://github.com/luau-lang/luau.git d87dca357ec377579c12e68651356f7d08fbedfb
+          git -C luau-src checkout -q FETCH_HEAD
+          python -I dev/bench/prepare_conformance.py luau-src conformance --luau pinned/luau/luau
+      - id: measure
+        shell: bash
+        env:
+          NEWER: ${{ needs.resolve.outputs.newer }}
+        run: |
+          measured="$(python -I dev/scripts/tool_pins.py measure --newer "$NEWER" \
+            --pinned pinned --newest newest --work "$RUNNER_TEMP/measure" 2> >(tee -a "$GITHUB_STEP_SUMMARY" >&2))"
+          echo "measured=$measured" >> "$GITHUB_OUTPUT"
+
+  propose:
+    needs: [resolve, measure]
+    if: ${{ !cancelled() && needs.measure.result == 'success' && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEWER: ${{ needs.resolve.outputs.newer }}
+          MEASURED: ${{ needs.measure.outputs.measured }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="$RUNNER_TEMP/title.txt" body="$RUNNER_TEMP/body.md"
+          python3 -I dev/scripts/tool_pins.py propose --newer "$NEWER" --measured "$MEASURED" \
+            --run-url "$RUN_URL" --title-file "$title" --body-file "$body"
+          if git diff --quiet; then echo "No newer tool makes the ensemble better."; exit 0; fi
+
+          # One branch per set of pins: a proposal that is already open or was closed is not repeated.
+          branch="bot/tool-pins-$(sha256sum dev/bench/ci/tool_pins.txt | cut -c1-8)"
+          if [[ -n "$(gh pr list --head "$branch" --state all --json number --jq '.[].number')" ]]; then
+            echo "Already proposed from $branch."; exit 0
+          fi
+          if ! git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -q -c "$branch"
+            git commit -q -F "$title" dev/bench/ci/tool_pins.txt
+            git push -q origin "$branch"
+          fi
+          gh pr create --draft --base master --head "$branch" --title "$(cat "$title")" --body-file "$body" || {
+            echo "::error::Pins are on $branch, but the pull request was not opened. Turn on Settings > Actions > General > Allow GitHub Actions to create and approve pull requests, then run this workflow again."
+            exit 1
+          }
