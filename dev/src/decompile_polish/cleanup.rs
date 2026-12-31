@@ -118,6 +118,8 @@ pub fn detect_provenance(src: &str) -> &'static str {
         || head.contains("Potassium Bytecode Intelligence Fallback")
     {
         "pass4-bytecode-disasm"
+    } else if head.contains("Decompiled with Fission") {
+        "fission"
     } else if head.contains("Decompiled with Tovek") || head.contains("Tovek") {
         "tovek"
     } else if head.contains("Decompiled with Potassium") {
@@ -377,6 +379,12 @@ pub fn compute_readability_score(
 mod tests {
     use super::*;
     use crate::decompile_polish::deobf::detect_obfuscation_fingerprint;
+
+    #[test]
+    fn fission_header_marks_provenance() {
+        let src = format!("{}print(1)\n", crate::tovek::fission::FISSION_HEADER);
+        assert_eq!(detect_provenance(&src), "fission");
+    }
 
     #[test]
     fn handles_multibyte_utf8_across_slice_boundaries() {

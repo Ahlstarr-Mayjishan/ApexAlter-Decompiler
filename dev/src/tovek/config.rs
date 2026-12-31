@@ -57,6 +57,15 @@ pub struct TovekConfig {
     pub tovek_cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub fallback_decompilers: Vec<FallbackDecompiler>,
+    /// `Fission.Batch` (SecondNewtonLaw/Fission). Runs before Tovek when present.
+    #[serde(default)]
+    pub fission_path: Option<PathBuf>,
+    /// `false` turns the Fission pass off even when `Fission.Batch` is found.
+    #[serde(default)]
+    pub fission_enabled: Option<bool>,
+    /// Per-script decompile budget passed to Fission (default 60000 ms).
+    #[serde(default)]
+    pub fission_budget_ms: Option<u64>,
 }
 
 impl TovekConfig {
@@ -98,6 +107,20 @@ impl TovekConfig {
 
     pub fn disasm_fallback_enabled(&self) -> bool {
         self.tovek_disasm_fallback.unwrap_or(true)
+    }
+
+    pub fn fission_budget_ms(&self) -> u64 {
+        self.fission_budget_ms
+            .unwrap_or(60_000)
+            .clamp(1_000, 600_000)
+    }
+
+    /// The Fission executable to run first, if it is on and present.
+    pub fn fission_exe(&self) -> Option<&Path> {
+        if self.fission_enabled == Some(false) {
+            return None;
+        }
+        self.fission_path.as_deref().filter(|p| p.is_file())
     }
 }
 
@@ -152,6 +175,8 @@ pub struct TovekSummary {
     pub recovered_strict: usize,
     pub recovered_dispatcher: usize,
     pub recovered_fallback: usize,
+    pub recovered_fission: usize,
+    pub fission_path: Option<String>,
     pub recovered_disasm: usize,
     pub skipped_invalid_bytecode: usize,
     pub failed: usize,
@@ -162,7 +187,10 @@ pub struct TovekSummary {
 
 impl TovekSummary {
     pub fn total_recovered(&self) -> usize {
-        self.recovered_strict + self.recovered_dispatcher + self.recovered_fallback
+        self.recovered_strict
+            + self.recovered_dispatcher
+            + self.recovered_fallback
+            + self.recovered_fission
     }
 
     /// Scripts that only have a disassembly stub (not real decompiled source).
@@ -248,6 +276,18 @@ pub fn load_config(application: Option<&Path>, export_root: Option<&Path>) -> To
             if config.fallback_decompilers.is_empty() && !parsed.fallback_decompilers.is_empty() {
                 config.fallback_decompilers = parsed.fallback_decompilers;
             }
+            if config.fission_path.is_none()
+                && let Some(p) = parsed.fission_path
+                && !p.as_os_str().is_empty()
+            {
+                config.fission_path = Some(p);
+            }
+            if config.fission_enabled.is_none() && parsed.fission_enabled.is_some() {
+                config.fission_enabled = parsed.fission_enabled;
+            }
+            if config.fission_budget_ms.is_none() && parsed.fission_budget_ms.is_some() {
+                config.fission_budget_ms = parsed.fission_budget_ms;
+            }
         }
     }
 
@@ -283,10 +323,44 @@ pub fn load_config(application: Option<&Path>, export_root: Option<&Path>) -> To
         }
     }
 
+    // POTASSIUM_FISSION is a path to Fission.Batch, or off/0 to skip the Fission pass.
+    if let Ok(value) = env::var("POTASSIUM_FISSION") {
+        let trimmed = value.trim();
+        if parse_on_off(trimmed) == Some(false) {
+            config.fission_enabled = Some(false);
+        } else if !trimmed.is_empty() && parse_on_off(trimmed).is_none() {
+            config.fission_path = Some(PathBuf::from(trimmed));
+        }
+    }
+    if config
+        .fission_path
+        .as_ref()
+        .is_none_or(|p| p.as_os_str().is_empty() || !p.is_file())
+    {
+        config.fission_path = find_fission(application)
+            .or_else(|| find_in_path(&["Fission.Batch.exe", "Fission.Batch"]));
+    }
+
     if config.tovek_args.is_none() {
         config.tovek_args = Some(vec!["-e".to_owned()]);
     }
     config
+}
+
+/// `Fission.Batch.exe` (with its `Fission.Batch.Worker.exe`) under `tools/fission`
+/// next to the application or in the managed tools folder.
+fn find_fission(application: Option<&Path>) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(app) = application {
+        roots.push(app.join("tools").join("fission"));
+    }
+    if let Some(parent) = managed_install_root(application).parent() {
+        roots.push(parent.join("fission"));
+    }
+    roots
+        .into_iter()
+        .map(|dir| dir.join("Fission.Batch.exe"))
+        .find(|exe| exe.is_file())
 }
 
 /// `POTASSIUM_TOVEK_AUTO_UPDATE` read as an explicit on/off switch; `None` when
