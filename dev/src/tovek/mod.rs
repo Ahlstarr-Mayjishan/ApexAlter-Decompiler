@@ -2,11 +2,13 @@
 //! - `config`: configuration, discovery, cache paths, job/summary types.
 //! - `updater`: verified GitHub auto-updater (`Kiet1308/Tovek`) & version probing.
 //! - `passes`: parallel `decompile-folder` (Pass 1 / 1b / 2 / 2b) & negative cache.
+//! - `fission`: Pass 0, Fission (`Fission.Batch`) first when it is present.
 //! - `fallback`: single-file worker pool & Pass 3 `fallbackDecompilers` chain.
 //! - Pass 4 delegates to `crate::bytecode::render_disasm_fallback`.
 
 pub mod config;
 pub mod fallback;
+pub mod fission;
 pub mod passes;
 pub mod updater;
 
@@ -117,6 +119,29 @@ pub fn resolve_sources(
     outcome.summary.unique_bytecodes = unique_jobs.len();
     if unique_jobs.is_empty() {
         outcome.summary.mode = "skipped-invalid".to_owned();
+        return Ok(outcome);
+    }
+
+    // Pass 0: Fission gets far more functions right than Tovek on Roblox code, so it
+    // goes first; Tovek and the passes after it only see what Fission did not decompile.
+    if let Some(exe) = config.fission_exe().map(Path::to_path_buf) {
+        outcome.summary.fission_path = Some(exe.display().to_string());
+        fission::run_fission(
+            &exe,
+            &config,
+            &cache_dir,
+            &unique_jobs,
+            cancel,
+            &mut outcome,
+            &mut progress,
+        )?;
+    }
+    let unique_jobs: Vec<ValidatedJob> = unique_jobs
+        .into_iter()
+        .filter(|job| !outcome.sources.contains_key(&job.cache_key))
+        .collect();
+    if unique_jobs.is_empty() {
+        outcome.summary.mode = "fission".to_owned();
         return Ok(outcome);
     }
 

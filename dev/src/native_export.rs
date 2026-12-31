@@ -118,7 +118,7 @@ pub fn inspect(path: &Path, cancel: &CancelToken) -> Result<String> {
         .filter(|s| {
             matches!(
                 s.status.as_str(),
-                "decompiled" | "cached" | "duplicate" | "tovek"
+                "decompiled" | "cached" | "duplicate" | "tovek" | "fission"
             )
         })
         .count();
@@ -468,7 +468,7 @@ fn build_hierarchy(
         } else {
             let recoverable = matches!(
                 script.status.as_str(),
-                "decompiled" | "cached" | "duplicate" | "tovek" | "tovek-dispatcher"
+                "decompiled" | "cached" | "duplicate" | "tovek" | "tovek-dispatcher" | "fission"
             ) || script.status.starts_with("fallback:");
             if recoverable && let Some(bytes) = load_source_bytes(root, script)? {
                 sources.insert(id.clone(), Arc::<[u8]>::from(bytes));

@@ -172,9 +172,16 @@ workspace. Keep machine-specific paths out of Git (the file is already in `.giti
 | `tovekDisasmFallback` | `true` | Use the built-in disassembler when every decompiler refuses a script. |
 | `tovekCacheDir` | `""` | Cache location. Empty uses the app cache under `%LOCALAPPDATA%`. |
 | `fallbackDecompilers` | `[]` | Extra command-line decompilers tried after Tovek. |
+| `fissionPath` | found | `Fission.Batch.exe` ([SecondNewtonLaw/Fission](https://github.com/SecondNewtonLaw/Fission), MIT). When present it runs before Tovek; on Roblox scripts it gets far more functions right. |
+| `fissionEnabled` | `true` | `false` skips Fission even when it is found. |
+| `fissionBudgetMs` | `60000` | Per-script time limit passed to Fission. |
 
 Tovek is found in this order: `POTASSIUM_TOVEK` environment variable, `potassium-rojo-tui.json`,
 the managed auto-updated copy, then `PATH`. Details: [NATIVE-EXPORTER.md](NATIVE-EXPORTER.md).
+
+Fission is found in this order: `POTASSIUM_FISSION` (a path, or `off`), `fissionPath`,
+`tools\fission\Fission.Batch.exe` next to the app or under `%LOCALAPPDATA%\PotassiumRojoTUI\tools\fission`,
+then `PATH`. Keep `Fission.Batch.Worker.exe` in the same folder. The app does not download Fission.
 
 ## The `_ref/` reference
 
